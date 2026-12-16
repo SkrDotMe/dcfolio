@@ -29,7 +29,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.1.0"
+#define VERSION       "1.2.0"
 #define MAX_COINS     16
 #define MAX_ROWS      200
 #define MAX_COLS      500
@@ -66,6 +66,7 @@ struct point {
 	int64_t t; /* unix seconds; the candle's closing time */
 	double c;
 	float o, h, l;
+	float v; /* traded volume in the quote currency */
 };
 
 struct series {
@@ -86,6 +87,7 @@ struct coin {
 	double price, high, low, volume, mcap;
 	double change;        /* 24h, percent; NaN = not known yet */
 	double above, below;  /* alert limits, 0 = none */
+	double hold;          /* amount owned, 0 = none */
 	int alert;            /* 1 = fired above, -1 = fired below */
 	int got;              /* set when a reply contained this coin */
 	int64_t updated;      /* unix seconds */
@@ -104,6 +106,7 @@ static enum { V_CHART, V_LIST } view;
 static int interval_ms = 5000;
 static char currency[12] = "USD";
 static int once, line_mode, use_color = 1, unicode;
+static int candles, show_volume;
 static char last_error[96], alert_text[96];
 static int bell;
 
@@ -828,11 +831,16 @@ static enum result candle_history(struct coin *c, int r)
 	if (p)
 		p += *p == '[';
 	while (p && (p = strchr(p, '['))) {
-		double f[5]; /* open time, open, high, low, close */
+		/*
+		 * Open time, open, high, low, close, then
+		 * Binance: volume, close time, quote volume
+		 * Kraken:  average price, volume, trade count
+		 */
+		double f[8], volume;
 		struct point pt;
 		int i;
 		p++;
-		for (i = 0; i < 5 && p; i++)
+		for (i = 0; i < 8 && p; i++)
 			p = json_value(p, &f[i]);
 		if (!p)
 			break;
@@ -841,8 +849,10 @@ static enum result candle_history(struct coin *c, int r)
 		if (!valid_time(f[0]) || !valid_price(f[1]) || !valid_price(f[2]) ||
 		    !valid_price(f[3]) || !valid_price(f[4]))
 			continue;
+		volume = kraken ? f[5] * f[6] : f[7];
 		pt = (struct point){ (int64_t)f[0] + step, f[4],
-		                     (float)f[1], (float)f[2], (float)f[3] };
+		                     (float)f[1], (float)f[2], (float)f[3],
+		                     valid_price(volume) ? (float)volume : 0 };
 		if (s->n && pt.t < s->v[s->n - 1].t)
 			continue;
 		if (!s->n || pt.t > s->v[s->n - 1].t) {
@@ -933,6 +943,7 @@ static enum result gecko_history(struct coin *c, int r)
 				break;
 			pt = &s->v[s->n++];
 			pt->o = pt->h = pt->l = (float)prev;
+			pt->v = 0;
 		}
 		pt = &s->v[s->n - 1];
 		pt->t = (int64_t)t;
@@ -1080,6 +1091,12 @@ static int history_due(const struct coin *c, int r)
 		return age >= LIST_HISTORY;
 	if (c->src == SRC_GECKO)
 		return age >= ranges[r].refresh * 1000LL;
+	/* Candles and volume also show the one in progress: update it at times. */
+	if (candles || show_volume) {
+		int64_t limit = s->step * 200LL; /* a fifth of its length */
+		if (age >= (limit < 30000 ? 30000 : limit > 900000 ? 900000 : limit))
+			return 1;
+	}
 	/* A new candle has started. The floor guards against clock skew. */
 	return age >= 30000 && (!s->n || time(NULL) > s->v[s->n - 1].t);
 }
@@ -1474,10 +1491,6 @@ static void build_line(const struct coin *c, const struct series *s,
 		if (line[i].c > *hi)
 			*hi = line[i].c;
 	}
-	if (*hi - *lo < *hi * 1e-6) {
-		*lo -= *hi * 0.005;
-		*hi += *hi * 0.005;
-	}
 }
 
 /* Dots per cell: Braille patterns give 2x4, plain ASCII 1x2. */
@@ -1493,6 +1506,10 @@ static void raster_line(double lo, double hi, int w, int h)
 	const double span = (double)line[line_len - 1].t - t0;
 	int i = 0, x, y, prev = -1;
 
+	if (hi - lo < hi * 1e-6) { /* flat */
+		lo -= hi * 0.005;
+		hi += hi * 0.005;
+	}
 	memset(cells, 0, (size_t)(w * h));
 	for (x = 0; x < dw; x++) {
 		double tx = t0 + span * x / (dw - 1);
@@ -1526,14 +1543,21 @@ static void raster_line(double lo, double hi, int w, int h)
 	}
 }
 
+static void put_empty(int x, int grid)
+{
+	if (grid && x % 4 == 0)
+		put(DIM, unicode ? "·" : ".");
+	else
+		put(NULL, " ");
+}
+
 static void put_line_row(int y, int w, const char *color, int grid)
 {
 	int x;
 	for (x = 0; x < w; x++) {
 		unsigned b = cells[y * w + x];
 		if (!b) {
-			int dot = grid && x % 4 == 0;
-			put(dot ? DIM : NULL, !dot ? " " : unicode ? "·" : ".");
+			put_empty(x, grid);
 		} else if (unicode) {
 			char u[4] = { (char)0xE2, (char)(0xA0 | b >> 6),
 			              (char)(0x80 | (b & 0x3F)), 0 };
@@ -1544,15 +1568,165 @@ static void put_line_row(int y, int w, const char *color, int grid)
 	}
 }
 
+static void high_low(const struct coin *c, const struct series *s,
+                     double *high, double *low)
+{
+	int i;
+	*high = *low = c->price;
+	for (i = 0; i < s->n; i++) {
+		if (s->v[i].h > *high)
+			*high = s->v[i].h;
+		if (s->v[i].l < *low)
+			*low = s->v[i].l;
+	}
+}
+
+/*
+ * Candles and volume: points are merged until there is at most one bar per
+ * column. Bars are aligned to absolute time, so they do not regroup when the
+ * window moves on.
+ */
+static struct point bars[MAX_COLS]; /* t = 0: no data */
+static int nbars;
+static int64_t bars_start, bar_len;
+
+static void build_bars(const struct coin *c, const struct series *s, int w)
+{
+	int64_t a = s->v[0].t - s->step, b = s->v[s->n - 1].t - s->step;
+	int64_t per = (b - a) / s->step / w + 1;
+	struct point *last = NULL;
+	int i;
+
+	/* Samples from CoinGecko are unevenly spaced; pairs hide the gaps. */
+	if (c->src == SRC_GECKO && per < 2)
+		per = 2;
+	while (b / (per * s->step) - a / (per * s->step) >= w)
+		per++;
+	bar_len = per * s->step;
+	bars_start = a / bar_len * bar_len;
+	nbars = (int)(b / bar_len - a / bar_len) + 1;
+	memset(bars, 0, (size_t)nbars * sizeof *bars);
+	for (i = 0; i < s->n; i++) {
+		const struct point *p = &s->v[i];
+		last = &bars[(p->t - s->step - bars_start) / bar_len];
+		if (!last->t) {
+			*last = *p;
+			continue;
+		}
+		last->c = p->c;
+		last->v += p->v;
+		if (p->h > last->h)
+			last->h = p->h;
+		if (p->l < last->l)
+			last->l = p->l;
+	}
+	/* The newest candle is still open: bring it up to the live price. */
+	last->c = c->price;
+	if ((float)c->price > last->h)
+		last->h = (float)c->price;
+	if ((float)c->price < last->l)
+		last->l = (float)c->price;
+}
+
+/* The bar shown in column x of w when the axis runs from t0 to t1. */
+static int bar_at(int x, int w, int64_t t0, int64_t t1)
+{
+	double t = (double)t0 + (double)(t1 - t0) * (x + 0.5) / w;
+	double k = (t - (double)bars_start) / (double)bar_len;
+	return k < 0 || k >= nbars ? -1 : (int)k;
+}
+
+/* Two half cells per row; each is empty, wick or body. */
+static void put_candle_row(int y, int w, int h, double lo, double hi, int grid)
+{
+	static const char *const glyph[2][3][3] = {
+		{ { " ", ",", "#" }, { "'", "|", "#" }, { "#", "#", "#" } },
+		{ { " ", "╷", "╻" }, { "╵", "│", "╽" }, { "╹", "╿", "┃" } },
+	};
+	const int64_t t0 = bars_start, t1 = bars_start + nbars * bar_len;
+	int x, first = 0;
+
+	for (x = 0; x < w; x++) {
+		int k = bar_at(x, w, t0, t1), part[2] = { 0, 0 }, i, end;
+		const struct point *p;
+
+		if (!x || k != bar_at(x - 1, w, t0, t1))
+			first = x;
+		for (end = x; end + 1 < w && bar_at(end + 1, w, t0, t1) == k; end++)
+			;
+		/* A wide bar draws its candle in the middle column. */
+		if (k < 0 || !bars[k].t || x != (first + end) / 2) {
+			put_empty(x, grid);
+			continue;
+		}
+		p = &bars[k];
+		for (i = 0; i < 2; i++) {
+			int at = 2 * y + i;
+			int open = ypos((double)p->o, lo, hi, 2 * h);
+			int close = ypos(p->c, lo, hi, 2 * h);
+			if (at >= (open < close ? open : close) &&
+			    at <= (open < close ? close : open))
+				part[i] = 2;
+			else if (at >= ypos((double)p->h, lo, hi, 2 * h) &&
+			         at <= ypos((double)p->l, lo, hi, 2 * h))
+				part[i] = 1;
+		}
+		if (part[0] || part[1])
+			put(p->c >= (double)p->o ? GREEN : RED,
+			    glyph[unicode][part[0]][part[1]]);
+		else
+			put_empty(x, grid);
+	}
+}
+
+/* Row y of h; the bars grow from the bottom in eighths of a cell. */
+static void put_volume_row(int y, int w, int h, double max,
+                           int64_t t0, int64_t t1)
+{
+	int x;
+	for (x = 0; x < w; x++) {
+		int k = bar_at(x, w, t0, t1), fill = 0;
+		if (k >= 0 && bars[k].v > 0) {
+			int level = (int)((double)bars[k].v / max * h * 8 + 0.5);
+			fill = (level > 0 ? level : 1) - (h - 1 - y) * 8;
+		}
+		if (fill <= 0) {
+			put(NULL, " ");
+		} else if (unicode) {
+			char u[4] = { (char)0xE2, (char)0x96,
+			              (char)(0x80 + (fill > 8 ? 8 : fill)), 0 };
+			put(DIM, u);
+		} else {
+			put(DIM, fill >= 8 ? "|" : fill >= 4 ? ":" : ".");
+		}
+	}
+}
+
+static int has_volume(const struct coin *c)
+{
+	return c->src != SRC_GECKO; /* it has only rolling 24h totals */
+}
+
 /* Draws h rows and the time axis below them. */
 static void draw_chart(const struct coin *c, const struct series *s, int h)
 {
 	static double label[MAX_ROWS];
-	double lo, hi, step, tick;
-	int y, w, dec, width, price_row;
+	double lo, hi, step, tick, max_volume = 0;
+	int64_t t0, t1;
+	int i, y, w, dec, width, price_row, vh = 0;
 	char tmp[80];
 
+	if (show_volume && has_volume(c) && h >= 6)
+		vh = h / 5;
+	h -= vh;
+
 	build_line(c, s, &lo, &hi);
+	if (candles)
+		high_low(c, s, &hi, &lo);
+	if (hi - lo < hi * 1e-6) {
+		lo -= hi * 0.005;
+		hi += hi * 0.005;
+	}
 	step = nice_step((hi - lo) / (h / 3 > 2 ? h / 3 : 2));
 	/* Leave a little slack so that a new high or low rarely rescales. */
 	tick = step / 5;
@@ -1567,7 +1741,16 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	if (w < 8)
 		return;
 
-	raster_line(lo, hi, w, h);
+	t0 = line[0].t;
+	t1 = line[line_len - 1].t;
+	if (candles || vh)
+		build_bars(c, s, w);
+	if (candles) {
+		t0 = bars_start;
+		t1 = bars_start + nbars * bar_len;
+	} else {
+		raster_line(lo, hi, w, h);
+	}
 	memset(label, 0, sizeof label);
 	for (tick = (double)(int64_t)(lo / step) * step; tick <= hi; tick += step)
 		if (tick >= lo)
@@ -1576,7 +1759,11 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 
 	for (y = 0; y < h; y++) {
 		begin_row();
-		put_line_row(y, w, c->price >= line[0].c ? GREEN : RED, label[y] > 0);
+		if (candles)
+			put_candle_row(y, w, h, lo, hi, label[y] > 0);
+		else
+			put_line_row(y, w, c->price >= line[0].c ? GREEN : RED,
+			             label[y] > 0);
 		if (y == price_row) {
 			put(NULL, " ");
 			putf(beyond_limit(c) ? ALERT : INVERT, " %*s ", width,
@@ -1587,8 +1774,18 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 		}
 		end_row();
 	}
+	for (i = 0; vh && i < nbars; i++)
+		if ((double)bars[i].v > max_volume)
+			max_volume = (double)bars[i].v;
+	for (y = 0; y < vh; y++) {
+		begin_row();
+		put_volume_row(y, w, vh, max_volume, t0, t1);
+		if (y == 0 && max_volume > 0)
+			putf(DIM, "  %*s", width, fmt_big(tmp, sizeof tmp, max_volume));
+		end_row();
+	}
 	begin_row();
-	draw_time_axis(line[0].t, line[line_len - 1].t, w);
+	draw_time_axis(t0, t1, w);
 	end_row();
 }
 
@@ -1611,6 +1808,37 @@ static const char *quote_name(const struct coin *c)
 {
 	return c->src == SRC_BINANCE && !strcmp(currency, "USD") ? "USDT"
 	                                                         : currency;
+}
+
+/* Money: two decimals, more for tiny amounts. */
+static const char *fmt_value(char *out, size_t size, double v)
+{
+	double a = v < 0 ? -v : v;
+	return fmt_price(out, size, v, a >= 1 || a <= 0 ? 2 : price_decimals(a));
+}
+
+static const char *fmt_gain(char *out, size_t size, double v)
+{
+	if (__builtin_isnan(v)) {
+		snprintf(out, size, "--");
+	} else {
+		out[0] = v < 0 ? '-' : '+';
+		fmt_value(out + 1, size - 1, v < 0 ? -v : v);
+	}
+	return out;
+}
+
+/* How much the value of the holding has changed in 24 hours. */
+static double holding_gain(const struct coin *c)
+{
+	double value = c->hold * c->price;
+	return c->change > -100 ? value - value / (1 + c->change / 100)
+	                        : __builtin_nan("");
+}
+
+static const char *gain_color(double v)
+{
+	return __builtin_isnan(v) ? DIM : v < 0 ? RED : GREEN;
 }
 
 static void draw_header(const struct coin *c)
@@ -1664,6 +1892,19 @@ static void draw_header(const struct coin *c)
 		put(DIM, c->name);
 	}
 	end_row();
+	if (c->hold > 0) {
+		char tmp[80];
+		const double gain = holding_gain(c);
+		begin_row();
+		putf(DIM, " Holding ");
+		putf(NULL, "%.10g", c->hold);
+		put(DIM, " = ");
+		put(BOLD, fmt_value(tmp, sizeof tmp, c->hold * c->price));
+		putf(NULL, " %s  ", quote_name(c));
+		put(gain_color(gain), fmt_gain(tmp, sizeof tmp, gain));
+		put(DIM, " 24h");
+		end_row();
+	}
 	if (rows >= 16) {
 		begin_row();
 		end_row();
@@ -1677,15 +1918,12 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 	begin_row();
 	for (i = 0; i < NRANGES; i++)
 		putf(i == range_sel ? INVERT : DIM, " %s ", ranges[i].name);
+	if (c->updated && show_volume && !has_volume(c))
+		put(DIM, "  no volume data");
 	/* The 24h figures are already in the header. */
 	if (c->updated && s->n && range_sel != R_24H) {
-		double hi = c->price, lo = c->price;
-		for (i = 0; i < s->n; i++) {
-			if (s->v[i].h > hi)
-				hi = s->v[i].h;
-			if (s->v[i].l < lo)
-				lo = s->v[i].l;
-		}
+		double hi, lo;
+		high_low(c, s, &hi, &lo);
 		put(NULL, "  ");
 		put_change((c->price / (double)s->v[0].o - 1) * 100);
 		if (col + 34 <= cols) {
@@ -1701,41 +1939,81 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 /* One block of rows per coin; taller terminals get taller sparklines. */
 static void draw_list(int last)
 {
-	int i, y, first, fit, height, spark, pair_w = 4, price_w = 5, vol_w, w;
+	int i, y, first, fit, height, spark, w, left;
+	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
+	int held = 0, missing = 0;
+	double total = 0, gain = 0;
 	int64_t newest = 0;
 	char tmp[80];
+#define WIDEN(var, text) do { \
+		int n_ = (int)strlen(text); \
+		if (n_ > var) \
+			var = n_; \
+	} while (0)
 
 	for (i = 0; i < ncoins; i++) {
 		const struct coin *c = &coins[i];
-		int n = (int)(strlen(c->sym) + strlen(quote_name(c))) + 1;
-		if (n > pair_w)
-			pair_w = n;
-		if (!c->updated)
+		snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
+		WIDEN(pair_w, tmp);
+		held += c->hold > 0;
+		if (!c->updated) {
+			missing += c->hold > 0;
 			continue;
-		n = (int)strlen(fmt_price(tmp, sizeof tmp, c->price,
-		                          price_decimals(c->price)));
-		if (n > price_w)
-			price_w = n;
+		}
+		WIDEN(price_w, fmt_price(tmp, sizeof tmp, c->price,
+		                         price_decimals(c->price)));
 		if (c->updated > newest)
 			newest = c->updated;
+		if (c->hold > 0) {
+			total += c->hold * c->price;
+			gain += holding_gain(c); /* unknown if any part is */
+			WIDEN(value_w, fmt_value(tmp, sizeof tmp, c->hold * c->price));
+			WIDEN(gain_w, fmt_gain(tmp, sizeof tmp, holding_gain(c)));
+		}
 	}
-	vol_w = cols >= 64 ? 9 : 0;
-	w = cols - pair_w - price_w - vol_w - 20;
-	if (w > 60)
-		w = 60;
+	if (held) {
+		WIDEN(value_w, "VALUE");
+		WIDEN(value_w, fmt_value(tmp, sizeof tmp, total));
+		WIDEN(gain_w, "24H +/-");
+		WIDEN(gain_w, fmt_gain(tmp, sizeof tmp, gain));
+		value_w += 2;
+		gain_w += 2;
+	}
+#undef WIDEN
+
+	/* Drop the least important columns when they do not fit. */
+	left = cols - pair_w - price_w - 15;
+	if (value_w > left)
+		value_w = gain_w = 0;
+	left -= value_w;
+	if (gain_w > left)
+		gain_w = 0;
+	left -= gain_w;
+	if (left >= 9 + 3 + 16)
+		vol_w = 9;
+	left -= vol_w;
+	w = left - 4 > 60 ? 60 : left - 4;
 
 	begin_row();
 	putf(DIM, " %-*s  %*s  %10s", pair_w, "COIN", price_w, "PRICE", "24H");
+	if (value_w)
+		putf(DIM, "%*s", value_w, "VALUE");
+	if (gain_w)
+		putf(DIM, "%*s", gain_w, "24H +/-");
 	if (vol_w)
 		putf(DIM, "%*s", vol_w, "VOLUME");
 	if (w >= 8)
-		put(DIM, "   LAST 24 HOURS");
+		putf(DIM, "   %.*s", w, "LAST 24 HOURS");
 	if (newest && col + 11 <= cols) {
 		pad_to(cols - 9);
 		put(DIM, clock_text(newest, tmp, sizeof tmp));
 	}
 	end_row();
 
+	if (held && last - row > 1)
+		last--; /* for the total */
+	else
+		held = 0;
 	height = (last - row) / ncoins;
 	height = height < 1 ? 1 : height > 3 ? 3 : height;
 	spark = height > 1 ? height - 1 : 1; /* the rest is spacing */
@@ -1758,28 +2036,55 @@ static void draw_list(int last)
 				snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
 				putf(i == cur && !once ? INVERT : CYAN, "%-*s", pair_w, tmp);
 				put(NULL, "  ");
-				if (c->updated) {
-					fmt_price(tmp, sizeof tmp, c->price,
-					          price_decimals(c->price));
-					pad_to(col + price_w - (int)strlen(tmp));
-					put(beyond_limit(c) ? ALERT : BOLD, tmp);
-					pad_to(col + 12 - change_width(c->change));
-					put_change(c->change);
-					if (vol_w)
-						putf(NULL, "%*s", vol_w,
-						     fmt_big(tmp, sizeof tmp, c->volume));
-				} else if (c->error[0]) {
-					put(YELLOW, c->error);
-				} else {
-					put(DIM, "...");
-				}
+			}
+			if (y == 0 && c->updated) {
+				const int own = c->hold > 0;
+				const double g = own ? holding_gain(c) : 0;
+				fmt_price(tmp, sizeof tmp, c->price,
+				          price_decimals(c->price));
+				pad_to(col + price_w - (int)strlen(tmp));
+				put(beyond_limit(c) ? ALERT : BOLD, tmp);
+				pad_to(col + 12 - change_width(c->change));
+				put_change(c->change);
+				if (value_w)
+					putf(NULL, "%*s", value_w, !own ? "" :
+					     fmt_value(tmp, sizeof tmp, c->hold * c->price));
+				if (gain_w)
+					putf(gain_color(g), "%*s", gain_w, !own ? "" :
+					     fmt_gain(tmp, sizeof tmp, g));
+				if (vol_w)
+					putf(NULL, "%*s", vol_w,
+					     fmt_big(tmp, sizeof tmp, c->volume));
+			} else if (y == 0) {
+				put(c->error[0] ? YELLOW : DIM,
+				    c->error[0] ? c->error : "...");
 			}
 			if (plot && y < spark) {
-				pad_to(pair_w + price_w + vol_w + 18);
+				pad_to(cols - left + 2);
 				put_line_row(y, w, c->price >= line[0].c ? GREEN : RED, 0);
 			}
 			end_row();
 		}
+	}
+	if (held) {
+		const double before = total - gain;
+		begin_row();
+		putf(BOLD, " %-*s", pair_w, "TOTAL");
+		if (value_w) {
+			const double pct = before > 0 ? gain / before * 100
+			                              : __builtin_nan("");
+			pad_to(pair_w + price_w + 15 - change_width(pct));
+			put_change(pct);
+			putf(BOLD, "%*s", value_w, fmt_value(tmp, sizeof tmp, total));
+		} else {
+			putf(BOLD, "  %s", fmt_value(tmp, sizeof tmp, total));
+		}
+		if (gain_w)
+			putf(gain_color(gain), "%*s", gain_w,
+			     fmt_gain(tmp, sizeof tmp, gain));
+		if (missing)
+			put(YELLOW, " partial");
+		end_row();
 	}
 }
 
@@ -1808,8 +2113,8 @@ static void draw_footer(const struct coin *c)
 		putf(DIM, "%s select  enter chart  r refresh  q quit",
 		     unicode ? "↑/↓" : "up/down");
 	else
-		putf(DIM, "1-7 or %s range  %sr refresh  q quit",
-		     unicode ? "←/→" : "left/right",
+		putf(DIM, "%s range  c candles  v volume  %sr refresh  q quit",
+		     unicode ? "1-7 ←/→" : "1-7",
 		     ncoins > 1 ? "tab coin  esc list  " : "");
 	end_row();
 }
@@ -1968,6 +2273,12 @@ static void read_keys(void)
 		} else if (ch == 127 || ch == 8 || (ch == 27 && n == 1)) {
 			if (view == V_CHART)
 				toggle_view();
+		} else if (ch == 'c' && view == V_CHART) {
+			candles = !candles;
+			dirty = 1;
+		} else if (ch == 'v' && view == V_CHART) {
+			show_volume = !show_volume;
+			dirty = 1;
 		} else if (ch == 'r') {
 			retry_now();
 		} else if (ch == 26) {
@@ -2026,6 +2337,7 @@ static void usage(FILE *f)
 	      "\n"
 	      "COIN is a ticker such as night or btc, or a CoinGecko id that\n"
 	      "contains a dash, such as midnight-3. Several coins open as a list.\n"
+	      "COIN:AMOUNT, such as night:5000, also shows the value you hold.\n"
 	      "Without coins, those in the configuration file are shown.\n"
 	      "\n"
 	      "Coin options, for the coin before them (or else the next one):\n"
@@ -2036,6 +2348,8 @@ static void usage(FILE *f)
 	      "  -r, --range RANGE     1h, 24h, 7d, 30d, 90d, 1y or all (default 24h)\n"
 	      "  -c, --currency CODE   quote currency (default usd)\n"
 	      "  -i, --interval SEC    refresh interval, 1-3600 (default 5)\n"
+	      "      --candles         draw candles instead of a line\n"
+	      "      --volume          draw volume bars\n"
 	      "  -1, --once            print once and exit\n"
 	      "  -l, --line            print one short line and exit, for status bars\n"
 	      "      --ascii           draw with plain ASCII characters\n"
@@ -2045,7 +2359,8 @@ static void usage(FILE *f)
 	      "  -V, --version         show version\n"
 	      "\n"
 	      "Keys: up/down or tab = coin, enter = chart, esc = list,\n"
-	      "      1-7 or left/right = range, r = refresh, q = quit\n"
+	      "      1-7 or left/right = range, c = candles, v = volume,\n"
+	      "      r = refresh, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dctick/config (see README)\n",
 	      f);
@@ -2066,22 +2381,6 @@ static void die(const char *what, const char *arg)
 	exit(2);
 }
 
-static struct coin *add_coin(const char *s)
-{
-	struct coin *c = &coins[ncoins];
-	if (*s == '$')
-		s++;
-	if (ncoins == MAX_COINS)
-		die("too many coins, the limit is 16", NULL);
-	if (!is_word(s, "-") || strlen(s) >= sizeof c->arg)
-		die("invalid coin", s);
-	to_case(c->arg, sizeof c->arg, s, 1);
-	to_case(c->sym, sizeof c->sym, s, 1);
-	c->change = __builtin_nan("");
-	ncoins++;
-	return c;
-}
-
 static double parse_number(const char *s)
 {
 	char *end;
@@ -2091,6 +2390,33 @@ static double parse_number(const char *s)
 	return v;
 }
 
+/* COIN or COIN:AMOUNT */
+static struct coin *add_coin(const char *s)
+{
+	struct coin *c = &coins[ncoins];
+	char word[sizeof c->arg];
+	size_t len;
+
+	if (*s == '$')
+		s++;
+	len = strcspn(s, ":");
+	if (ncoins == MAX_COINS)
+		die("too many coins, the limit is 16", NULL);
+	if (len >= sizeof word)
+		die("invalid coin", s);
+	memcpy(word, s, len);
+	word[len] = 0;
+	if (!is_word(word, "-"))
+		die("invalid coin", s);
+	if (s[len])
+		c->hold = parse_number(s + len + 1);
+	to_case(c->arg, sizeof c->arg, word, 1);
+	to_case(c->sym, sizeof c->sym, word, 1);
+	c->change = __builtin_nan("");
+	ncoins++;
+	return c;
+}
+
 /* Settings of one coin. Returns 0 if the name is unknown. */
 static int coin_option(struct coin *c, const char *name, const char *value)
 {
@@ -2098,6 +2424,8 @@ static int coin_option(struct coin *c, const char *name, const char *value)
 		c->above = parse_number(value);
 	else if (!strcmp(name, "below"))
 		c->below = parse_number(value);
+	else if (!strcmp(name, "hold"))
+		c->hold = parse_number(value);
 	else
 		return 0;
 	return 1;
@@ -2110,6 +2438,15 @@ static void inherit_options(struct coin *c, const struct coin *from)
 		c->above = from->above;
 	if (c->below <= 0)
 		c->below = from->below;
+	if (c->hold <= 0)
+		c->hold = from->hold;
+}
+
+static int parse_switch(const char *s)
+{
+	if (strcmp(s, "yes") && strcmp(s, "no"))
+		die("expected yes or no", s);
+	return *s == 'y';
 }
 
 /* Settings shared by the command line and the configuration file. */
@@ -2132,6 +2469,10 @@ static int global_option(const char *name, const char *value)
 		if (end == value || *end || n < 1 || n > 3600)
 			die("interval must be 1-3600 seconds", value);
 		interval_ms = (int)n * 1000;
+	} else if (!strcmp(name, "candles")) {
+		candles = parse_switch(value);
+	} else if (!strcmp(name, "volume")) {
+		show_volume = parse_switch(value);
 	} else {
 		return 0;
 	}
@@ -2140,7 +2481,7 @@ static int global_option(const char *name, const char *value)
 
 /*
  * "name = value" lines; # starts a comment. A coin line may carry settings:
- * coin = night above=0.035 below=0.030
+ * coin = night hold=5000 above=0.035 below=0.030
  */
 static void read_config(void)
 {
@@ -2247,6 +2588,10 @@ static void parse_args(int argc, char **argv)
 			once = 1;
 		} else if (IS("-l", "--line")) {
 			once = line_mode = 1;
+		} else if (IS(NULL, "--candles")) {
+			candles = 1;
+		} else if (IS(NULL, "--volume")) {
+			show_volume = 1;
 		} else if (IS(NULL, "--ascii")) {
 			unicode = 0;
 		} else if (IS(NULL, "--unicode")) {
