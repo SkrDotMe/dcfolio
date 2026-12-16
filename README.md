@@ -128,6 +128,15 @@ set -g status-right "#(dctick --line night btc)"
 dctick reads `~/.config/dctick/config` (or `$XDG_CONFIG_HOME/dctick/config`) if
 it exists. With coins listed there, plain `dctick` is enough.
 
+[config.example](config.example) lists every setting and is a good start:
+
+```sh
+mkdir -p ~/.config/dctick
+cp config.example ~/.config/dctick/config
+```
+
+A configuration in use might look like this:
+
 ```
 # one line per coin, with optional holdings and alert limits
 coin = night hold=5000 above=0.035 below=0.030

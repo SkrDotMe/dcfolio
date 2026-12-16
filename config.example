@@ -1,0 +1,33 @@
+# Example configuration for dctick
+#
+# Copy this file to ~/.config/dctick/config and edit it to taste.
+# Everything after a # is a comment. Command line options override this file.
+
+# Coins to show, one per line. Use a ticker such as btc, or a CoinGecko id that
+# contains a dash, such as midnight-3.
+coin = night
+coin = btc
+coin = eth
+
+# A coin can have settings after its name, without spaces around the "=":
+#   hold   amount you own; shows its value and the total
+#   above  alert when the price rises to this
+#   below  alert when the price falls to this
+# Alert limits are in the currency chosen below. Use a point for decimals.
+#coin = night hold=5000 above=0.035 below=0.025
+#coin = btc hold=0.05
+
+# Quote currency: usd, eur, ...
+currency = usd
+
+# Chart range at startup: 1h, 24h, 7d, 30d, 90d, 1y or all
+range = 24h
+
+# Seconds between price updates, 1-3600
+interval = 5
+
+# Draw candles instead of a line: yes or no
+candles = no
+
+# Draw volume bars below the chart: yes or no
+volume = no
