@@ -1,7 +1,7 @@
 # Example configuration for dctick
 #
 # Copy this file to ~/.config/dctick/config and edit it to taste.
-# Everything after a # is a comment. Command line options override this file.
+# A # starts a comment. Command line options override this file.
 
 # Coins to show, one per line. Use a ticker such as btc, or a CoinGecko id that
 # contains a dash, such as midnight-3.
@@ -16,6 +16,12 @@ coin = eth
 # Alert limits are in the currency chosen below. Use a point for decimals.
 #coin = night hold=5000 above=0.035 below=0.025
 #coin = btc hold=0.05
+
+# Command to run when a price rises above or falls below its limit, for example
+# to send a push message with ntfy. It is run directly, not through a shell.
+# Available: %coin% %price% %limit% %currency% %change% %time%
+#on_above = ntfy publish mytopic "%coin% rose above %limit% and is now %price%"
+#on_below = ntfy publish mytopic "%coin% fell below %limit% and is now %price%"
 
 # Quote currency: usd, eur, ...
 currency = usd

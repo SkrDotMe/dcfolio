@@ -8,11 +8,13 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +24,7 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,8 +32,10 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.2.0"
+#define VERSION       "1.3.0"
 #define MAX_COINS     16
+#define MAX_ARGS      64
+#define MAX_LINE      1024    /* in the configuration file */
 #define MAX_ROWS      200
 #define MAX_COLS      500
 #define MAX_POINTS    1000
@@ -107,7 +112,7 @@ static int interval_ms = 5000;
 static char currency[12] = "USD";
 static int once, line_mode, use_color = 1, unicode;
 static int candles, show_volume;
-static char last_error[96], alert_text[96];
+static char last_error[96], alert_text[96], command_error[96];
 static int bell;
 
 static volatile sig_atomic_t quit, resized = 1;
@@ -116,6 +121,8 @@ static sigset_t wait_mask; /* signal mask that is active only while sleeping */
 
 static void render(void);
 static void read_keys(void);
+static int price_decimals(double v);
+static const char *quote_name(const struct coin *c);
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -761,7 +768,8 @@ static enum result gecko_ticker(struct coin **list, int n)
 			c->change = json_num(p, end, "price_change_percentage_24h");
 			c->mcap = json_num(p, end, "market_cap");
 			json_str(p, end, "name", c->name, sizeof c->name);
-			if (json_str(p, end, "symbol", sym, sizeof sym))
+			if (json_str(p, end, "symbol", sym, sizeof sym) &&
+			    is_word(sym, "-_."))
 				to_case(c->sym, sizeof c->sym, sym, 1);
 		}
 	}
@@ -1003,6 +1011,132 @@ static const char *clock_text(int64_t when, char *out, size_t size)
 	return out;
 }
 
+/* Commands from the configuration file, run when an alert fires. */
+struct command {
+	char text[MAX_LINE];
+	char *argv[MAX_ARGS + 1];
+};
+static struct command on_above, on_below;
+static int children;
+
+static const char *const placeholders[] = {
+	"coin", "price", "limit", "currency", "change", "time",
+};
+enum { NPLACEHOLDERS = sizeof placeholders / sizeof *placeholders };
+
+/*
+ * If s starts with %word%, return its length and set *which to the index of
+ * the placeholder, or to NPLACEHOLDERS if it is unknown. Otherwise return 0.
+ */
+static size_t placeholder_at(const char *s, int *which)
+{
+	size_t n;
+	if (*s != '%')
+		return 0;
+	n = strspn(s + 1, "abcdefghijklmnopqrstuvwxyz_");
+	if (!n || s[n + 1] != '%')
+		return 0;
+	for (*which = 0; *which < NPLACEHOLDERS; ++*which)
+		if (strlen(placeholders[*which]) == n &&
+		    !strncmp(s + 1, placeholders[*which], n))
+			break;
+	return n + 2;
+}
+
+/*
+ * Start the command without a shell: every word of the template stays one
+ * argument whatever the values are. Output is discarded to keep the screen
+ * intact, and nobody waits for the command here; see reap_commands().
+ */
+static void run_command(const struct command *cmd, const struct coin *c,
+                        double limit)
+{
+	static char text[MAX_LINE * 4];
+	char values[NPLACEHOLDERS][32], *argv[MAX_ARGS + 1];
+	posix_spawn_file_actions_t files;
+	posix_spawnattr_t attr;
+	sigset_t defaults;
+	size_t used = 0;
+	pid_t pid;
+	int i, err;
+
+	if (!cmd->argv[0])
+		return;
+	snprintf(values[0], sizeof values[0], "%s", c->sym);
+	snprintf(values[1], sizeof values[1], "%.*f", price_decimals(c->price),
+	         c->price);
+	snprintf(values[2], sizeof values[2], "%.10g", limit);
+	snprintf(values[3], sizeof values[3], "%s", quote_name(c));
+	if (__builtin_isnan(c->change))
+		strcpy(values[4], "?");
+	else
+		snprintf(values[4], sizeof values[4], "%+.1f%%", c->change);
+	clock_text(c->updated, values[5], sizeof values[5]);
+
+	for (i = 0; cmd->argv[i]; i++) {
+		const char *s = cmd->argv[i];
+		argv[i] = text + used;
+		while (*s) {
+			int which;
+			size_t skip = placeholder_at(s, &which), n = skip ? 0 : 1;
+			const char *from = s;
+			if (skip) {
+				from = values[which];
+				n = strlen(from);
+			}
+			if (used + n + 1 >= sizeof text) {
+				snprintf(command_error, sizeof command_error,
+				         "alert command too long");
+				return;
+			}
+			memcpy(text + used, from, n);
+			used += n;
+			s += skip ? skip : 1;
+		}
+		text[used++] = 0;
+	}
+	argv[i] = NULL;
+
+	/* Give the command normal signal handling and its own process group. */
+	sigemptyset(&defaults);
+	sigaddset(&defaults, SIGPIPE);
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK |
+	                         POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+	posix_spawnattr_setsigmask(&attr, &wait_mask);
+	posix_spawnattr_setsigdefault(&attr, &defaults);
+	posix_spawnattr_setpgroup(&attr, 0);
+	posix_spawn_file_actions_init(&files);
+	posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_adddup2(&files, 1, 2);
+	err = posix_spawnp(&pid, argv[0], &files, &attr, argv, environ);
+	posix_spawn_file_actions_destroy(&files);
+	posix_spawnattr_destroy(&attr);
+	if (err)
+		snprintf(command_error, sizeof command_error, "cannot run %.40s: %s",
+		         argv[0], strerror(err));
+	else
+		children++;
+}
+
+/* Collect finished alert commands; called whenever the program is awake. */
+static void reap_commands(void)
+{
+	int status;
+	while (children && waitpid(-1, &status, WNOHANG) > 0) {
+		children--;
+		if (status) {
+			snprintf(command_error, sizeof command_error,
+			         "alert command failed (%s %d)",
+			         WIFEXITED(status) ? "exit code" : "signal",
+			         WIFEXITED(status) ? WEXITSTATUS(status)
+			                           : WTERMSIG(status));
+			dirty = 1;
+		}
+	}
+}
+
 static int beyond_limit(const struct coin *c)
 {
 	if (!c->updated)
@@ -1017,12 +1151,14 @@ static void check_alert(struct coin *c)
 	int hit = beyond_limit(c);
 
 	if (hit && hit != c->alert) {
+		const double limit = hit > 0 ? c->above : c->below;
 		char stamp[12];
 		bell = 1;
-		snprintf(alert_text, sizeof alert_text, "ALERT %s %s %g at %s",
-		         c->sym, hit > 0 ? "above" : "below",
-		         hit > 0 ? c->above : c->below,
+		snprintf(alert_text, sizeof alert_text, "ALERT %s %s %.10g at %s",
+		         c->sym, hit > 0 ? "above" : "below", limit,
 		         clock_text(c->updated, stamp, sizeof stamp));
+		if (!once) /* status bars would repeat it on every run */
+			run_command(hit > 0 ? &on_above : &on_below, c, limit);
 	}
 	/* Re-arm only after a clear retreat, so hovering does not ring twice. */
 	if (hit)
@@ -1055,7 +1191,10 @@ static void settle(struct coin *c, enum result r)
 		c->fails = 0;
 		if (!c->hist_fails)
 			c->error[0] = 0;
-		check_alert(c);
+		/* Kraken's 24h change arrives next, and the alert may quote it. */
+		if (!__builtin_isnan(c->change) || c->src != SRC_KRAKEN ||
+		    c->hist_fails)
+			check_alert(c);
 	} else if (r == E_NOTFOUND) {
 		snprintf(c->error, sizeof c->error, "%s/%s was not found",
 		         c->arg, currency);
@@ -1183,8 +1322,10 @@ static int work(void)
 			c->s[r].fetched = mono_ms();
 			c->hist_fails = 0;
 			c->error[0] = 0;
-			if (c->src == SRC_KRAKEN)
+			if (c->src == SRC_KRAKEN) {
 				kraken_change(c);
+				check_alert(c);
+			}
 		} else {
 			snprintf(c->error, sizeof c->error, "%s", last_error);
 			c->hist_next = backoff(c->hist_fails++);
@@ -2105,6 +2246,8 @@ static void draw_footer(const struct coin *c)
 		putf(ALERT, " %s ", alert_text);
 		put(NULL, " ");
 	}
+	if (command_error[0])
+		putf(YELLOW, "%s  ", command_error);
 	if (*error)
 		putf(YELLOW, "%s%s", error,
 		     view == V_CHART && c->next == NEVER ? ""
@@ -2246,7 +2389,7 @@ static void read_keys(void)
 		return;
 	}
 	if (alert_text[0]) { /* any key acknowledges the alert */
-		alert_text[0] = 0;
+		alert_text[0] = command_error[0] = 0;
 		dirty = 1;
 	}
 	for (i = 0; i < n; i++) {
@@ -2479,6 +2622,60 @@ static int global_option(const char *name, const char *value)
 	return 1;
 }
 
+/* Split s into words; quotes and backslashes work as in a shell. */
+static void parse_command(struct command *cmd, const char *s)
+{
+	char *out = cmd->text;
+	int n = 0;
+
+	while (*(s += strspn(s, " \t"))) {
+		char quote = 0;
+		const char *p;
+
+		if (n == MAX_ARGS)
+			die("too many words in the command", NULL);
+		cmd->argv[n++] = out;
+		for (; *s && (quote || (*s != ' ' && *s != '\t')); s++) {
+			if (quote ? *s == quote : *s == '"' || *s == '\'') {
+				quote = quote ? 0 : *s;
+				continue;
+			}
+			if (*s == '\\' && quote != '\'' && s[1])
+				s++;
+			*out++ = *s;
+		}
+		if (quote)
+			die("missing closing quote", NULL);
+		*out++ = 0;
+		for (p = cmd->argv[n - 1]; *p; p++) {
+			int which;
+			size_t len = placeholder_at(p, &which);
+			if (!len)
+				continue;
+			if (which == NPLACEHOLDERS)
+				die("unknown placeholder", p);
+			p += len - 1;
+		}
+	}
+	if (!n)
+		die("missing command", NULL);
+	cmd->argv[n] = NULL;
+}
+
+/* Cut a comment: a # outside quotes that starts a word. */
+static void strip_comment(char *s)
+{
+	char quote = 0, prev = ' ';
+	for (; *s; prev = *s++) {
+		if (*s == '#' && !quote && strchr(" \t", prev)) {
+			*s = 0;
+			return;
+		}
+		if (quote ? *s == quote : *s == '"' || *s == '\'')
+			quote = quote ? 0 : *s;
+	}
+}
+
 /*
  * "name = value" lines; # starts a comment. A coin line may carry settings:
  * coin = night hold=5000 above=0.035 below=0.030
@@ -2488,7 +2685,7 @@ static void read_config(void)
 	static const char space[] = " \t\r\n";
 	static char path[512];
 	const char *dir = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-	char text[512];
+	char text[MAX_LINE];
 	FILE *f;
 	int n;
 
@@ -2508,7 +2705,7 @@ static void read_config(void)
 
 		if (!strchr(text, '\n') && !feof(f))
 			die("line too long", NULL);
-		text[strcspn(text, "#")] = 0;
+		strip_comment(text);
 		name = text + strspn(text, space);
 		if (!*name)
 			continue;
@@ -2520,6 +2717,10 @@ static void read_config(void)
 		value += strspn(value, space);
 		for (len = strlen(value); len && strchr(space, value[len - 1]); len--)
 			value[len - 1] = 0;
+		if (!strcmp(name, "on_above") || !strcmp(name, "on_below")) {
+			parse_command(name[3] == 'a' ? &on_above : &on_below, value);
+			continue;
+		}
 		if (strcmp(name, "coin")) {
 			if (!global_option(name, value))
 				die("unknown setting", name);
@@ -2698,6 +2899,7 @@ int main(int argc, char **argv)
 			raise(SIGTSTP);
 			tui_enter();
 		}
+		reap_commands();
 		if (dirty || resized)
 			render();
 		if (work())

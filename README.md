@@ -114,6 +114,33 @@ bottom until you press a key. The alert is armed again once the price has moved
 0.5 % back. Only the price at each refresh is checked, so a spike between two
 refreshes can go unnoticed. Alerts work only while dctick is running.
 
+#### Running your own command
+
+The configuration file can name a command to run when an alert fires, for
+example to send a push message with [ntfy](https://ntfy.sh):
+
+```
+on_above = ntfy publish mytopic "%coin% rose above %limit% and is now %price%"
+on_below = ntfy publish mytopic "%coin% fell below %limit% and is now %price%"
+```
+
+| Placeholder | Example |
+|---|---|
+| `%coin%` | `NIGHT` |
+| `%price%` | `0.03512` |
+| `%limit%` | `0.035` |
+| `%currency%` | `USDT` |
+| `%change%` | `+4.2%`, the change in 24 hours |
+| `%time%` | `20:19:07` |
+
+Quotes group words as in a shell, but no shell is involved, so aliases, `~`,
+pipes and variables do not work; put those in a script and run that. The command
+runs in the background and its output is discarded. If it cannot be started or
+fails, dctick says so at the bottom of the screen. To test it, set a limit that
+is already passed: `dctick btc --above 1`.
+
+Commands run only in the live view, not with `--once` or `--line`.
+
 ### Status bars
 
 `--line` prints plain text, for example for tmux:
