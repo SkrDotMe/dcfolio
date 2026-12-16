@@ -46,6 +46,7 @@ dctick night -r 7d                # start with the 7 day chart
 dctick night -c eur               # prices in euros
 dctick night --candles --volume   # candles with volume bars
 dctick night:5000 btc:0.05        # include the value of your holdings
+dctick night:5000@0.042           # and your profit, bought at 0.042 on average
 dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
 dctick -1 btc                     # print once and exit, handy in scripts
 dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
@@ -100,7 +101,19 @@ no volume bars, and their candles are built from price samples.
 
 Write the amount after the coin, as in `night:5000`, to see its value and how
 much that value changed in 24 hours. The watchlist also shows the total. If some
-price is missing, the total is marked `partial`. With the default currency, USDT
+price is missing, the total is marked `partial`.
+
+Add the average price you paid for one coin, as in `night:5000@0.042`, to see
+your profit or loss (P/L) as an amount and as a percentage of the cost:
+
+```
+ Holding 5000 = 152.10 EUR  -8.80 24h  Avg 0.042  P/L -57.90 -27.6%
+```
+
+Include trading fees in the average if you want them counted. The total P/L
+covers only the coins that have an average price.
+
+With the default currency, USDT
 and USD prices are added together as if they were equal. Amounts given on the
 command line are visible to other users of the machine and stay in your shell
 history; the configuration file avoids both.
@@ -113,6 +126,9 @@ terminal bell rings once, the price is highlighted, and a message stays at the
 bottom until you press a key. The alert is armed again once the price has moved
 0.5 % back. Only the price at each refresh is checked, so a spike between two
 refreshes can go unnoticed. Alerts work only while dctick is running.
+
+The limits are shown above the chart and in the watchlist. Those that also run a
+command of yours (see below) are marked `(custom)`, or `*` in the watchlist.
 
 #### Running your own command
 
@@ -165,9 +181,9 @@ cp config.example ~/.config/dctick/config
 A configuration in use might look like this:
 
 ```
-# one line per coin, with optional holdings and alert limits
-coin = night hold=5000 above=0.035 below=0.030
-coin = btc hold=0.05
+# one line per coin, with optional holdings, average price and alert limits
+coin = night hold=5000 avg=0.042 above=0.035 below=0.030
+coin = btc hold=0.05 avg=39500
 coin = eth
 
 currency = eur
@@ -178,7 +194,9 @@ volume = yes
 ```
 
 Command line options override the file. Coins on the command line replace the
-listed ones, but keep the holdings and limits set for them in the file.
+listed ones, but keep the settings given for them in the file. Average prices and
+alert limits are in the currency of the file, so they are ignored if you choose
+another one with `--currency`.
 
 ## Data sources
 

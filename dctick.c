@@ -32,7 +32,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.3.0"
+#define VERSION       "1.4.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -93,6 +93,7 @@ struct coin {
 	double change;        /* 24h, percent; NaN = not known yet */
 	double above, below;  /* alert limits, 0 = none */
 	double hold;          /* amount owned, 0 = none */
+	double avg;           /* average purchase price, 0 = not given */
 	int alert;            /* 1 = fired above, -1 = fired below */
 	int got;              /* set when a reply contained this coin */
 	int64_t updated;      /* unix seconds */
@@ -1977,9 +1978,50 @@ static double holding_gain(const struct coin *c)
 	                        : __builtin_nan("");
 }
 
+/* Profit or loss with its percentage of the cost, e.g. "-57.75 -27.5%". */
+static const char *fmt_profit(char *out, size_t size, double value, double cost)
+{
+	size_t n;
+	fmt_gain(out, size, value - cost);
+	n = strlen(out);
+	snprintf(out + n, size - n, " %+.1f%%", (value / cost - 1) * 100);
+	return out;
+}
+
 static const char *gain_color(double v)
 {
 	return __builtin_isnan(v) ? DIM : v < 0 ? RED : GREEN;
+}
+
+static int text_width(const char *s)
+{
+	int n = 0;
+	for (; *s; s++)
+		n += (*s & 0xC0) != 0x80;
+	return n;
+}
+
+/* The limits of a coin, or "". A custom command is marked with custom. */
+static const char *fmt_alerts(char *out, size_t size, const struct coin *c,
+                              const char *above, const char *below,
+                              const char *custom)
+{
+	int n = 0;
+	*out = 0;
+	if (c->above > 0)
+		n = snprintf(out, size, "%s%.10g%s", above, c->above,
+		             on_above.argv[0] ? custom : "");
+	if (c->below > 0)
+		snprintf(out + n, size - (size_t)n, "%s%s%.10g%s", n ? " " : "",
+		         below, c->below, on_below.argv[0] ? custom : "");
+	return out;
+}
+
+/* As shown in the list, e.g. ">=0.035* <=0.025*" with real symbols. */
+static const char *short_alerts(char *out, size_t size, const struct coin *c)
+{
+	return fmt_alerts(out, size, c, unicode ? "≥" : ">",
+	                  unicode ? "≤" : "<", "*");
 }
 
 static void draw_header(const struct coin *c)
@@ -2044,8 +2086,31 @@ static void draw_header(const struct coin *c)
 		putf(NULL, " %s  ", quote_name(c));
 		put(gain_color(gain), fmt_gain(tmp, sizeof tmp, gain));
 		put(DIM, " 24h");
-		end_row();
+		if (c->avg > 0) {
+			put(DIM, "  Avg ");
+			putf(NULL, "%.10g", c->avg);
+			put(DIM, "  P/L ");
+			put(gain_color(c->price - c->avg),
+			    fmt_profit(tmp, sizeof tmp, c->hold * c->price,
+			               c->hold * c->avg));
+		}
 	}
+	if (c->above > 0 || c->below > 0) {
+		char tmp[120];
+		fmt_alerts(tmp, sizeof tmp, c, " above ", " below ", " (custom)");
+		/* Share the row with the holding when there is room. */
+		if (c->hold > 0 && col + 9 + text_width(tmp) <= cols) {
+			put(NULL, "  ");
+		} else {
+			if (c->hold > 0)
+				end_row();
+			begin_row();
+		}
+		put(DIM, " Alert");
+		put(NULL, tmp);
+	}
+	if (c->hold > 0 || c->above > 0 || c->below > 0)
+		end_row();
 	if (rows >= 16) {
 		begin_row();
 		end_row();
@@ -2077,17 +2142,21 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 	end_row();
 }
 
+static int alerts_shown; /* did the list have room for the limits? */
+
 /* One block of rows per coin; taller terminals get taller sparklines. */
 static void draw_list(int last)
 {
 	int i, y, first, fit, height, spark, w, left;
 	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
+	int alert_w = 0, profit_w = 0;
 	int held = 0, missing = 0;
 	double total = 0, gain = 0;
+	double cost = 0, worth = 0; /* only coins with a purchase price */
 	int64_t newest = 0;
 	char tmp[80];
 #define WIDEN(var, text) do { \
-		int n_ = (int)strlen(text); \
+		int n_ = text_width(text); \
 		if (n_ > var) \
 			var = n_; \
 	} while (0)
@@ -2096,6 +2165,7 @@ static void draw_list(int last)
 		const struct coin *c = &coins[i];
 		snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
 		WIDEN(pair_w, tmp);
+		WIDEN(alert_w, short_alerts(tmp, sizeof tmp, c));
 		held += c->hold > 0;
 		if (!c->updated) {
 			missing += c->hold > 0;
@@ -2110,6 +2180,13 @@ static void draw_list(int last)
 			gain += holding_gain(c); /* unknown if any part is */
 			WIDEN(value_w, fmt_value(tmp, sizeof tmp, c->hold * c->price));
 			WIDEN(gain_w, fmt_gain(tmp, sizeof tmp, holding_gain(c)));
+			if (c->avg > 0) {
+				cost += c->hold * c->avg;
+				worth += c->hold * c->price;
+				WIDEN(profit_w, fmt_profit(tmp, sizeof tmp,
+				                           c->hold * c->price,
+				                           c->hold * c->avg));
+			}
 		}
 	}
 	if (held) {
@@ -2120,16 +2197,31 @@ static void draw_list(int last)
 		value_w += 2;
 		gain_w += 2;
 	}
+	if (cost > 0) {
+		WIDEN(profit_w, fmt_profit(tmp, sizeof tmp, worth, cost));
+		profit_w += 2;
+	}
+	if (alert_w) {
+		WIDEN(alert_w, "ALERTS");
+		alert_w += 2;
+	}
 #undef WIDEN
 
 	/* Drop the least important columns when they do not fit. */
 	left = cols - pair_w - price_w - 15;
 	if (value_w > left)
-		value_w = gain_w = 0;
+		value_w = profit_w = gain_w = 0;
 	left -= value_w;
+	if (profit_w > left)
+		profit_w = 0;
+	left -= profit_w;
+	if (alert_w > left)
+		alert_w = 0;
+	left -= alert_w;
 	if (gain_w > left)
 		gain_w = 0;
 	left -= gain_w;
+	alerts_shown = alert_w > 0;
 	if (left >= 9 + 3 + 16)
 		vol_w = 9;
 	left -= vol_w;
@@ -2139,8 +2231,12 @@ static void draw_list(int last)
 	putf(DIM, " %-*s  %*s  %10s", pair_w, "COIN", price_w, "PRICE", "24H");
 	if (value_w)
 		putf(DIM, "%*s", value_w, "VALUE");
+	if (profit_w)
+		putf(DIM, "%*s", profit_w, "P/L");
 	if (gain_w)
 		putf(DIM, "%*s", gain_w, "24H +/-");
+	if (alert_w)
+		putf(DIM, "%*s", alert_w, "ALERTS");
 	if (vol_w)
 		putf(DIM, "%*s", vol_w, "VOLUME");
 	if (w >= 8)
@@ -2190,9 +2286,19 @@ static void draw_list(int last)
 				if (value_w)
 					putf(NULL, "%*s", value_w, !own ? "" :
 					     fmt_value(tmp, sizeof tmp, c->hold * c->price));
+				if (profit_w)
+					putf(gain_color(c->price - c->avg), "%*s", profit_w,
+					     !own || c->avg <= 0 ? "" :
+					     fmt_profit(tmp, sizeof tmp, c->hold * c->price,
+					                c->hold * c->avg));
 				if (gain_w)
 					putf(gain_color(g), "%*s", gain_w, !own ? "" :
 					     fmt_gain(tmp, sizeof tmp, g));
+				if (alert_w) {
+					short_alerts(tmp, sizeof tmp, c);
+					pad_to(col + alert_w - text_width(tmp));
+					put(NULL, tmp);
+				}
 				if (vol_w)
 					putf(NULL, "%*s", vol_w,
 					     fmt_big(tmp, sizeof tmp, c->volume));
@@ -2220,6 +2326,9 @@ static void draw_list(int last)
 		} else {
 			putf(BOLD, "  %s", fmt_value(tmp, sizeof tmp, total));
 		}
+		if (profit_w)
+			putf(gain_color(worth - cost), "%*s", profit_w,
+			     fmt_profit(tmp, sizeof tmp, worth, cost));
 		if (gain_w)
 			putf(gain_color(gain), "%*s", gain_w,
 			     fmt_gain(tmp, sizeof tmp, gain));
@@ -2232,7 +2341,11 @@ static void draw_list(int last)
 static void draw_footer(const struct coin *c)
 {
 	const char *error = c->error;
-	int i;
+	int i, custom = 0;
+
+	for (i = 0; i < ncoins; i++)
+		custom |= (coins[i].above > 0 && on_above.argv[0]) ||
+		          (coins[i].below > 0 && on_below.argv[0]);
 
 	/* Coins without a price show their error in the list itself. */
 	if (view == V_LIST)
@@ -2253,8 +2366,9 @@ static void draw_footer(const struct coin *c)
 		     view == V_CHART && c->next == NEVER ? ""
 		                                         : " - retrying, r = now");
 	else if (view == V_LIST)
-		putf(DIM, "%s select  enter chart  r refresh  q quit",
-		     unicode ? "↑/↓" : "up/down");
+		putf(DIM, "%s select  enter chart  r refresh  q quit%s",
+		     unicode ? "↑/↓" : "up/down",
+		     custom && alerts_shown ? "  * custom alert" : "");
 	else
 		putf(DIM, "%s range  c candles  v volume  %sr refresh  q quit",
 		     unicode ? "1-7 ←/→" : "1-7",
@@ -2480,7 +2594,8 @@ static void usage(FILE *f)
 	      "\n"
 	      "COIN is a ticker such as night or btc, or a CoinGecko id that\n"
 	      "contains a dash, such as midnight-3. Several coins open as a list.\n"
-	      "COIN:AMOUNT, such as night:5000, also shows the value you hold.\n"
+	      "COIN:AMOUNT, such as night:5000, also shows the value you hold, and\n"
+	      "COIN:AMOUNT@PRICE your profit when you paid PRICE each on average.\n"
 	      "Without coins, those in the configuration file are shown.\n"
 	      "\n"
 	      "Coin options, for the coin before them (or else the next one):\n"
@@ -2533,7 +2648,7 @@ static double parse_number(const char *s)
 	return v;
 }
 
-/* COIN or COIN:AMOUNT */
+/* COIN, COIN:AMOUNT or COIN:AMOUNT@AVERAGE_PRICE */
 static struct coin *add_coin(const char *s)
 {
 	struct coin *c = &coins[ncoins];
@@ -2551,8 +2666,19 @@ static struct coin *add_coin(const char *s)
 	word[len] = 0;
 	if (!is_word(word, "-"))
 		die("invalid coin", s);
-	if (s[len])
-		c->hold = parse_number(s + len + 1);
+	if (s[len]) {
+		char amount[48];
+		const char *at = strchr(s, '@');
+		const char *from = s + len + 1;
+		size_t n = at ? (size_t)(at - from) : strlen(from);
+		if (n >= sizeof amount)
+			die("invalid number", from);
+		memcpy(amount, from, n);
+		amount[n] = 0;
+		c->hold = parse_number(amount);
+		if (at)
+			c->avg = parse_number(at + 1);
+	}
 	to_case(c->arg, sizeof c->arg, word, 1);
 	to_case(c->sym, sizeof c->sym, word, 1);
 	c->change = __builtin_nan("");
@@ -2569,20 +2695,29 @@ static int coin_option(struct coin *c, const char *name, const char *value)
 		c->below = parse_number(value);
 	else if (!strcmp(name, "hold"))
 		c->hold = parse_number(value);
+	else if (!strcmp(name, "avg"))
+		c->avg = parse_number(value);
 	else
 		return 0;
 	return 1;
 }
 
-/* Fill in settings that c does not have yet. */
-static void inherit_options(struct coin *c, const struct coin *from)
+/*
+ * Fill in settings that c does not have yet. Prices are skipped when they are
+ * in another currency than the one shown.
+ */
+static void inherit_options(struct coin *c, const struct coin *from, int prices)
 {
+	if (c->hold <= 0)
+		c->hold = from->hold;
+	if (!prices)
+		return;
+	if (c->avg <= 0)
+		c->avg = from->avg;
 	if (c->above <= 0)
 		c->above = from->above;
 	if (c->below <= 0)
 		c->below = from->below;
-	if (c->hold <= 0)
-		c->hold = from->hold;
 }
 
 static int parse_switch(const char *s)
@@ -2678,7 +2813,7 @@ static void strip_comment(char *s)
 
 /*
  * "name = value" lines; # starts a comment. A coin line may carry settings:
- * coin = night hold=5000 above=0.035 below=0.030
+ * coin = night hold=5000 avg=0.042 above=0.035 below=0.030
  */
 static void read_config(void)
 {
@@ -2757,10 +2892,12 @@ static void parse_args(int argc, char **argv)
 	const size_t nvalued = sizeof valued / sizeof *valued;
 	static struct coin saved[MAX_COINS], early; /* early: before any coin */
 	int nsaved = ncoins, i, j, only_coins = 0, has_early = 0;
+	char config_currency[sizeof currency];
 
 	/* Coins on the command line replace the configured ones. */
 	memcpy(saved, coins, sizeof saved);
 	memset(coins, 0, sizeof coins);
+	memcpy(config_currency, currency, sizeof currency);
 	ncoins = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -2809,13 +2946,13 @@ static void parse_args(int argc, char **argv)
 			die("unknown option", a);
 		}
 		if (coin && add_coin(coin) == coins)
-			inherit_options(coins, &early);
+			inherit_options(coins, &early, 1);
 	}
 	if (!ncoins) {
 		if (has_early)
 			die("coin options need a coin", NULL);
-		memcpy(coins, saved, sizeof saved);
-		ncoins = nsaved;
+		for (i = 0; i < nsaved; i++)
+			add_coin(saved[i].arg);
 	}
 	if (!ncoins) {
 		usage(stderr);
@@ -2825,9 +2962,12 @@ static void parse_args(int argc, char **argv)
 		struct coin *c = &coins[i];
 		for (j = 0; j < nsaved; j++)
 			if (!strcmp(saved[j].arg, c->arg))
-				inherit_options(c, &saved[j]);
+				inherit_options(c, &saved[j],
+				                !strcmp(currency, config_currency));
 		if (c->above > 0 && c->below >= c->above)
 			die("the upper limit must be above the lower one", c->arg);
+		if (c->avg > 0 && c->hold <= 0)
+			die("avg needs hold", c->arg);
 	}
 	view = ncoins > 1 ? V_LIST : V_CHART;
 }

@@ -11,11 +11,12 @@ coin = eth
 
 # A coin can have settings after its name, without spaces around the "=":
 #   hold   amount you own; shows its value and the total
+#   avg    average price you paid for one; shows your profit or loss
 #   above  alert when the price rises to this
 #   below  alert when the price falls to this
-# Alert limits are in the currency chosen below. Use a point for decimals.
-#coin = night hold=5000 above=0.035 below=0.025
-#coin = btc hold=0.05
+# Prices are in the currency chosen below. Use a point for decimals.
+#coin = night hold=5000 avg=0.042 above=0.035 below=0.025
+#coin = btc hold=0.05 avg=39500
 
 # Command to run when a price rises above or falls below its limit, for example
 # to send a push message with ntfy. It is run directly, not through a shell.
