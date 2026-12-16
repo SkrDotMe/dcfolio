@@ -2542,6 +2542,11 @@ static void read_config(void)
 	config_path = NULL;
 }
 
+static int is_option(const char *arg, const char *brief, const char *full)
+{
+	return !strcmp(arg, brief) || !strcmp(arg, full);
+}
+
 static void parse_args(int argc, char **argv)
 {
 	static const struct { char key; const char *name; } valued[] = {
@@ -2560,7 +2565,6 @@ static void parse_args(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i], *coin = NULL;
 		size_t k = nvalued;
-#define IS(s, l) ((s && !strcmp(a, s)) || !strcmp(a, l))
 		if (!only_coins && a[0] == '-')
 			for (k = 0; k < nvalued; k++)
 				if ((a[1] == valued[k].key && !a[2]) ||
@@ -2578,32 +2582,31 @@ static void parse_args(int argc, char **argv)
 			coin = a;
 		} else if (!strcmp(a, "--")) {
 			only_coins = 1;
-		} else if (IS("-h", "--help")) {
+		} else if (is_option(a, "-h", "--help")) {
 			usage(stdout);
 			exit(0);
-		} else if (IS("-V", "--version")) {
+		} else if (is_option(a, "-V", "--version")) {
 			puts("dctick " VERSION);
 			exit(0);
-		} else if (IS("-1", "--once")) {
+		} else if (is_option(a, "-1", "--once")) {
 			once = 1;
-		} else if (IS("-l", "--line")) {
+		} else if (is_option(a, "-l", "--line")) {
 			once = line_mode = 1;
-		} else if (IS(NULL, "--candles")) {
+		} else if (!strcmp(a, "--candles")) {
 			candles = 1;
-		} else if (IS(NULL, "--volume")) {
+		} else if (!strcmp(a, "--volume")) {
 			show_volume = 1;
-		} else if (IS(NULL, "--ascii")) {
+		} else if (!strcmp(a, "--ascii")) {
 			unicode = 0;
-		} else if (IS(NULL, "--unicode")) {
+		} else if (!strcmp(a, "--unicode")) {
 			unicode = 1;
-		} else if (IS(NULL, "--no-color")) {
+		} else if (!strcmp(a, "--no-color")) {
 			use_color = 0;
 		} else if (a[1] && a[1] != '-' && a[2]) {
 			coin = a + 1; /* "-night" works as well */
 		} else {
 			die("unknown option", a);
 		}
-#undef IS
 		if (coin && add_coin(coin) == coins)
 			inherit_options(coins, &early);
 	}
