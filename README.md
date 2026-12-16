@@ -1,7 +1,7 @@
 # dctick
 
 A lightweight live cryptocurrency tracker for the Linux terminal, written in
-plain C. It shows the current price and a chart, and works well over SSH.
+plain C. It shows live prices, charts and price alerts, and works well over SSH.
 
 ```
  NIGHT/USDT  0.03207  ▼ -7.39% 24h                                       Binance 20:19:07
@@ -39,11 +39,13 @@ sudo make install          # optional, installs to /usr/local/bin
 ## Usage
 
 ```sh
-dctick night             # live view of NIGHT
-dctick btc eth night     # several coins, switch with Tab
-dctick night -r 7d       # start with the 7 day chart
-dctick night -c eur      # prices in euros
-dctick -1 btc            # print once and exit, handy in scripts
+dctick night                      # live chart of NIGHT
+dctick btc eth night              # watchlist, Enter opens a chart
+dctick night -r 7d                # start with the 7 day chart
+dctick night -c eur               # prices in euros
+dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
+dctick -1 btc                     # print once and exit, handy in scripts
+dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
 ```
 
 | Option | Meaning |
@@ -51,16 +53,57 @@ dctick -1 btc            # print once and exit, handy in scripts
 | `-r`, `--range RANGE` | `1h`, `24h`, `7d`, `30d`, `90d`, `1y` or `all` (default `24h`) |
 | `-c`, `--currency CODE` | quote currency (default `usd`) |
 | `-i`, `--interval SEC` | refresh interval, 1-3600 seconds (default 5) |
+| `-a`, `--above PRICE` | alert when the coin rises to this price |
+| `-b`, `--below PRICE` | alert when the coin falls to this price |
 | `-1`, `--once` | print once and exit; automatic when not on a terminal |
+| `-l`, `--line` | print all coins on one short line and exit |
 | `--ascii`, `--unicode` | force plain ASCII or Braille drawing |
 | `--no-color` | disable colors; the `NO_COLOR` variable works too |
 
 | Key | Action |
 |---|---|
+| `↑` `↓`, `Tab` | change the coin |
+| `Enter`, `Esc` | open the chart, return to the watchlist |
 | `1`-`7`, `←` `→` | change the chart range |
-| `Tab`, `↑` `↓` | change the coin |
 | `r` | refresh now |
 | `q`, `Ctrl-C` | quit |
+
+### Alerts
+
+`--above` and `--below` apply to the coin before them, so each coin can have its
+own limits: `dctick btc -b 40000 night -a 0.035`. When a limit is reached, the
+terminal bell rings once, the price is highlighted, and a message stays at the
+bottom until you press a key. The alert is armed again once the price has moved
+0.5 % back. Only the price at each refresh is checked, so a spike between two
+refreshes can go unnoticed. Alerts work only while dctick is running.
+
+### Status bars
+
+`--line` prints plain text, for example for tmux:
+
+```
+set -g status-interval 60
+set -g status-right "#(dctick --line night btc)"
+```
+
+## Configuration
+
+dctick reads `~/.config/dctick/config` (or `$XDG_CONFIG_HOME/dctick/config`) if
+it exists. With coins listed there, plain `dctick` is enough.
+
+```
+# one line per coin, with optional alert limits
+coin = night above=0.035 below=0.030
+coin = btc
+coin = eth
+
+currency = eur
+range = 7d
+interval = 10
+```
+
+Command line options override the file. Coins on the command line replace the
+listed ones, but keep the limits set for them in the file.
 
 ## Data sources
 
@@ -69,10 +112,12 @@ No account or API key is needed.
 1. **Binance** public market data is used when the pair exists. With the default
    currency this is the USDT pair, which tracks the US dollar closely but not
    exactly.
-2. **CoinGecko** is the fallback for other coins and currencies. Its free data
-   updates about once a minute, so dctick does not poll it more often. Its
-   history is limited to one year (also for `all`), and it allows only a few
-   requests per minute. If you hit the limit, dctick waits and retries.
+2. **Kraken** is tried next. It covers many euro pairs, such as NIGHT/EUR. Prices
+   are refreshed at most every 2 seconds.
+3. **CoinGecko** is the fallback for everything else. Its free data updates about
+   once a minute, so dctick does not poll it more often. Its history is limited
+   to one year (also for `all`), and it allows only a few requests per minute.
+   If you hit the limit, dctick waits and retries.
 
 If several coins share a ticker, CoinGecko's largest one by market cap is used.
 To pick another, pass its CoinGecko id if the id contains a dash, for example
@@ -83,18 +128,18 @@ To pick another, pass its CoinGecko id if the id contains a dash, for example
 Measured on x86-64 Ubuntu (WSL 2) with a 100x30 terminal and the default 5
 second interval:
 
-| | |
-|---|---|
-| CPU | about 4-6 ms per minute (under 0.01 % of one core) |
-| Wakeups | about 22 per minute |
-| Memory | 10 MB resident, of which 2.2 MB is private |
-| Terminal output | about 4.5 KB per minute |
-| Binary | 55 KB |
+| | one coin | list of four, two sources |
+|---|---|---|
+| CPU per minute | about 4 ms | about 6 ms |
+| Wakeups per minute | about 22 | about 34 |
+| Terminal output per minute | about 4 KB | about 9 KB |
+| Memory (private) | 10 MB (2.2 MB) | 10 MB (2.4 MB) |
 
 How it gets there:
 
 - One thread sleeps in `ppoll()` until a key is pressed or a refresh is due.
-- A single TLS connection is kept open, and resumed cheaply if it drops.
+- One TLS connection per source is kept open, and resumed cheaply if it drops.
+- All coins of a source are updated with a single request.
 - Chart history is cached, and only new candles are downloaded.
 - Only the screen rows that changed are sent, in a single write.
 
@@ -108,7 +153,7 @@ If your SSH session has no UTF-8 locale but your terminal supports it, use
 ## Disclaimer
 
 Prices come from third parties and may be delayed or wrong. This is not
-financial advice. The project is not affiliated with Binance or CoinGecko.
+financial advice. The project is not affiliated with Binance, Kraken or CoinGecko.
 
 ## License
 
