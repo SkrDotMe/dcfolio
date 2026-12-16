@@ -29,59 +29,69 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.0.0"
-#define BINANCE_HOST  "data-api.binance.vision"
-#define GECKO_HOST    "api.coingecko.com"
+#define VERSION       "1.1.0"
 #define MAX_COINS     16
 #define MAX_ROWS      200
 #define MAX_COLS      500
 #define MAX_POINTS    1000
 #define MAX_RESPONSE  (4u << 20)
 #define KEEP_BUFFER   (64u << 10)
-#define HTTP_TIMEOUT  10000 /* ms, whole request */
-#define GECKO_MIN_MS  60000 /* CoinGecko refreshes its free data once a minute */
+#define MAX_PATH      1600
+#define HTTP_TIMEOUT  10000   /* ms, whole request */
 #define MAX_PRICE     1e15
+#define DUE_SLACK     300     /* ms, lets neighbouring refreshes share a wakeup */
+#define LIST_HISTORY  1800000 /* ms between sparkline updates */
+#define CHANGE_MAXAGE 21600000 /* ms, see needed_history() */
+#define NEVER         INT64_MAX
 
 enum { R_1H, R_24H, R_7D, R_30D, R_90D, R_1Y, R_ALL, NRANGES };
 
 static const struct range {
-	const char *name, *interval; /* Binance candle size */
-	int step, limit;             /* candle length in seconds, candle count */
-	int days, refresh;           /* CoinGecko window and refetch period (s) */
+	const char *name;
+	const char *interval; /* Binance: candle size, its length, candle count */
+	int step, limit;
+	int kraken_step;
+	int days, refresh;    /* CoinGecko: window and refetch period (s) */
 } ranges[NRANGES] = {
-	{ "1h",  "1m",  60,     60,         1,   300 },
-	{ "24h", "5m",  300,    288,        1,   300 },
-	{ "7d",  "30m", 1800,   336,        7,   3600 },
-	{ "30d", "2h",  7200,   360,        30,  3600 },
-	{ "90d", "6h",  21600,  360,        90,  21600 },
-	{ "1y",  "1d",  86400,  365,        365, 86400 },
-	{ "all", "1w",  604800, MAX_POINTS, 365, 86400 },
+	{ "1h",  "1m",  60,     60,         60,     1,   300 },
+	{ "24h", "5m",  300,    288,        300,    1,   300 },
+	{ "7d",  "30m", 1800,   336,        1800,   7,   3600 },
+	{ "30d", "2h",  7200,   360,        3600,   30,  3600 },
+	{ "90d", "6h",  21600,  360,        14400,  90,  21600 },
+	{ "1y",  "1d",  86400,  365,        86400,  365, 86400 },
+	{ "all", "1w",  604800, MAX_POINTS, 604800, 365, 86400 },
 };
 
 struct point {
 	int64_t t; /* unix seconds; the candle's closing time */
 	double c;
-	float h, l;
+	float o, h, l;
 };
 
 struct series {
 	struct point *v;
-	int n;
+	int n, step;     /* step: seconds per point */
 	int64_t fetched; /* monotonic ms, 0 = never */
 };
 
-enum source { SRC_NONE, SRC_BINANCE, SRC_GECKO };
+/* In order of preference. */
+enum source { SRC_NONE, SRC_BINANCE, SRC_KRAKEN, SRC_GECKO, NSOURCES };
 
 struct coin {
 	char arg[48];  /* what the user typed, upper case */
 	char sym[16];  /* ticker shown in the UI */
-	char id[80];   /* Binance pair or CoinGecko id */
+	char id[80];   /* pair or coin id at the source */
 	char name[40];
 	enum source src;
-	double price, change, high, low, volume, mcap;
-	int64_t updated; /* unix seconds */
-	int64_t next;    /* monotonic ms of the next refresh */
-	int fails;
+	double price, high, low, volume, mcap;
+	double change;        /* 24h, percent; NaN = not known yet */
+	double above, below;  /* alert limits, 0 = none */
+	int alert;            /* 1 = fired above, -1 = fired below */
+	int got;              /* set when a reply contained this coin */
+	int64_t updated;      /* unix seconds */
+	int64_t next;         /* monotonic ms of the next price request */
+	int64_t hist_next;    /* do not request history before this */
+	int fails, hist_fails;
 	char error[96];
 	struct series s[NRANGES];
 };
@@ -90,9 +100,12 @@ enum result { OK, E_FAIL, E_NOTFOUND };
 
 static struct coin coins[MAX_COINS];
 static int ncoins, cur, range_sel = R_24H;
+static enum { V_CHART, V_LIST } view;
 static int interval_ms = 5000;
 static char currency[12] = "USD";
-static int once, use_color = 1, unicode;
+static int once, line_mode, use_color = 1, unicode;
+static char last_error[96], alert_text[96];
+static int bell;
 
 static volatile sig_atomic_t quit, resized = 1;
 static int dirty = 1, suspend_req;
@@ -120,12 +133,12 @@ static int wait_fds(struct pollfd *p, nfds_t n, int64_t ms)
 	return ppoll(p, n, &ts, &wait_mask);
 }
 
-__attribute__((format(printf, 2, 3)))
-static void fail(struct coin *c, const char *fmt, ...)
+__attribute__((format(printf, 1, 2)))
+static void fail(const char *fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	vsnprintf(c->error, sizeof c->error, fmt, ap);
+	vsnprintf(last_error, sizeof last_error, fmt, ap);
 	va_end(ap);
 }
 
@@ -156,15 +169,30 @@ static int is_word(const char *s, const char *extra)
 
 /* ------------------------------------------------------------ HTTPS client */
 
-static struct {
-	SSL_CTX *ctx;
+static const struct {
+	const char *name, *host;
+	int min_interval; /* ms between price requests */
+} sources[NSOURCES] = {
+	[SRC_BINANCE] = { "Binance", "data-api.binance.vision", 1000 },
+	[SRC_KRAKEN]  = { "Kraken", "api.kraken.com", 2000 },
+	/* CoinGecko refreshes its free data once a minute. */
+	[SRC_GECKO]   = { "CoinGecko", "api.coingecko.com", 60000 },
+};
+
+/* One keep-alive connection per source, opened on first use. */
+struct conn {
 	SSL *ssl;
 	SSL_SESSION *session; /* resumed on reconnect: much cheaper handshake */
-	const char *host, *session_host;
-	int fd;
+	int fd;               /* 0 = closed */
+};
+static struct conn conns[NSOURCES];
+
+static struct {
+	SSL_CTX *ctx;
+	struct conn *c; /* the connection in use */
 	int retry_after;
 	const char *error;
-} net = { .fd = -1 };
+} net;
 
 static struct {
 	char *p;
@@ -173,10 +201,9 @@ static struct {
 
 static int on_new_session(SSL *ssl, SSL_SESSION *s)
 {
-	(void)ssl;
-	SSL_SESSION_free(net.session);
-	net.session = s;
-	net.session_host = net.host;
+	struct conn *c = SSL_get_app_data(ssl);
+	SSL_SESSION_free(c->session);
+	c->session = s;
 	return 1; /* we keep the reference */
 }
 
@@ -196,16 +223,18 @@ static int net_init(void)
 
 static void net_close(void)
 {
-	if (net.ssl) {
+	struct conn *c = net.c;
+
+	if (c->ssl) {
 		ERR_clear_error();
 		/* Without this OpenSSL marks the session as not resumable. */
-		SSL_set_shutdown(net.ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
-		SSL_free(net.ssl);
-		net.ssl = NULL;
+		SSL_set_shutdown(c->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+		SSL_free(c->ssl);
+		c->ssl = NULL;
 	}
-	if (net.fd >= 0)
-		close(net.fd);
-	net.fd = -1;
+	if (c->fd)
+		close(c->fd);
+	c->fd = 0;
 }
 
 /* Sleep until fd is ready while keeping the UI responsive. */
@@ -233,11 +262,11 @@ static int net_wait(int fd, short events, int64_t deadline)
 /* Returns 1 if the TLS operation that returned r should be retried. */
 static int tls_retry(int r, int64_t deadline)
 {
-	switch (SSL_get_error(net.ssl, r)) {
+	switch (SSL_get_error(net.c->ssl, r)) {
 	case SSL_ERROR_WANT_READ:
-		return net_wait(net.fd, POLLIN, deadline);
+		return net_wait(net.c->fd, POLLIN, deadline);
 	case SSL_ERROR_WANT_WRITE:
-		return net_wait(net.fd, POLLOUT, deadline);
+		return net_wait(net.c->fd, POLLOUT, deadline);
 	}
 	return 0;
 }
@@ -250,7 +279,6 @@ static int net_connect(const char *host, int64_t deadline)
 	int r, one = 1;
 
 	net_close();
-	net.host = host;
 	if (getaddrinfo(host, "443", &hints, &list)) {
 		net.error = "cannot resolve host (offline?)";
 		return 0;
@@ -268,32 +296,33 @@ static int net_connect(const char *host, int64_t deadline)
 		    (errno == EINPROGRESS &&
 		     net_wait(fd, POLLOUT, limit < deadline ? limit : deadline) &&
 		     !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) && !err)) {
-			net.fd = fd;
+			net.c->fd = fd;
 			break;
 		}
 		close(fd);
 	}
 	freeaddrinfo(list);
-	if (net.fd < 0)
+	if (!net.c->fd)
 		return 0;
-	setsockopt(net.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+	setsockopt(net.c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
 	net.error = "TLS setup failed";
-	net.ssl = SSL_new(net.ctx);
-	if (!net.ssl || !SSL_set_tlsext_host_name(net.ssl, host) ||
-	    !SSL_set1_host(net.ssl, host) || !SSL_set_fd(net.ssl, net.fd)) {
+	net.c->ssl = SSL_new(net.ctx);
+	if (!net.c->ssl || !SSL_set_tlsext_host_name(net.c->ssl, host) ||
+	    !SSL_set1_host(net.c->ssl, host) || !SSL_set_fd(net.c->ssl, net.c->fd)) {
 		net_close();
 		return 0;
 	}
-	if (net.session && net.session_host == host)
-		SSL_set_session(net.ssl, net.session);
+	SSL_set_app_data(net.c->ssl, net.c);
+	if (net.c->session)
+		SSL_set_session(net.c->ssl, net.c->session);
 	net.error = "TLS handshake failed";
 	do {
 		ERR_clear_error();
-		r = SSL_connect(net.ssl);
+		r = SSL_connect(net.c->ssl);
 	} while (r != 1 && tls_retry(r, deadline));
 	if (r != 1) {
-		if (SSL_get_verify_result(net.ssl) != X509_V_OK)
+		if (SSL_get_verify_result(net.c->ssl) != X509_V_OK)
 			net.error = "TLS certificate verification failed";
 		net_close();
 		return 0;
@@ -317,14 +346,14 @@ static int net_read(int64_t deadline)
 	}
 	do {
 		ERR_clear_error();
-		r = SSL_read(net.ssl, buf.p + buf.len, (int)(buf.cap - buf.len - 1));
+		r = SSL_read(net.c->ssl, buf.p + buf.len, (int)(buf.cap - buf.len - 1));
 	} while (r <= 0 && tls_retry(r, deadline));
 	if (r > 0) {
 		buf.len += (size_t)r;
 		buf.p[buf.len] = 0;
 		return 1;
 	}
-	return SSL_get_error(net.ssl, r) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+	return SSL_get_error(net.c->ssl, r) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
 }
 
 /* Decode a chunked body in place, reading more as needed. */
@@ -379,7 +408,7 @@ static int exchange(const char *req, int reqlen, const char **body,
 	buf.len = 0;
 	do {
 		ERR_clear_error();
-		r = SSL_write(net.ssl, req, reqlen);
+		r = SSL_write(net.c->ssl, req, reqlen);
 	} while (r <= 0 && tls_retry(r, deadline));
 	if (r <= 0)
 		return 0;
@@ -421,9 +450,10 @@ static int exchange(const char *req, int reqlen, const char **body,
 	return status;
 }
 
-static int http_get(const char *host, const char *path, const char **body)
+static int http_get(enum source src, const char *path, const char **body)
 {
-	char req[512];
+	const char *host = sources[src].host;
+	char req[MAX_PATH + 256];
 	int64_t deadline = mono_ms() + HTTP_TIMEOUT;
 	int n = snprintf(req, sizeof req,
 		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: dctick/" VERSION "\r\n"
@@ -436,8 +466,10 @@ static int http_get(const char *host, const char *path, const char **body)
 		buf.p = NULL;
 		buf.cap = 0;
 	}
+	net.c = &conns[src];
+	net.retry_after = 0;
 	while (!quit) {
-		int reused = net.ssl && net.host == host;
+		int reused = net.c->ssl != NULL;
 		int status;
 		if (!reused && !net_connect(host, deadline))
 			return 0;
@@ -455,7 +487,7 @@ static int http_get(const char *host, const char *path, const char **body)
 
 /* -------------------------------------------------------------------- JSON */
 
-/* These cover exactly what the two APIs return; this is no general parser. */
+/* These cover exactly what the three APIs return; this is no general parser. */
 
 static const char *json_skip(const char *p) /* past an object or array */
 {
@@ -529,84 +561,273 @@ static int valid_price(double v)
 	return v > 0 && v < MAX_PRICE;
 }
 
-static int valid_time(double ms)
+static int valid_time(double seconds)
 {
-	return ms > 0 && ms < 1e14;
+	return seconds > 0 && seconds < 1e11;
 }
 
-static enum result http_error(struct coin *c, int status, const char *who)
+static enum result http_error(enum source src, int status)
 {
+	const char *who = sources[src].name;
 	if (!status)
-		fail(c, "%s: %s", who, net.error);
+		fail("%s: %s", who, net.error);
 	else if (status == 429 || status == 418)
-		fail(c, "%s: rate limit reached", who);
+		fail("%s: rate limit reached", who);
 	else
-		fail(c, "%s: HTTP error %d", who, status);
+		fail("%s: HTTP error %d", who, status);
 	return E_FAIL;
 }
 
-static enum result binance_ticker(struct coin *c, const char *pair)
+static void set_price(struct coin *c, double price, double high, double low,
+                      double volume)
 {
-	char path[128];
-	const char *b, *end;
-	double price, open;
-	int status;
+	c->price = price;
+	c->high = high;
+	c->low = low;
+	c->volume = volume;
+	c->updated = time(NULL);
+	c->got = 1;
+}
 
-	snprintf(path, sizeof path, "/api/v3/ticker/24hr?type=MINI&symbol=%s", pair);
-	status = http_get(BINANCE_HOST, path, &b);
+/* Join coin ids into path: PREFIX a SEP b SEP c SUFFIX. */
+static void join_ids(char *path, const char *prefix, const char *sep,
+                     const char *suffix, struct coin **list, int n)
+{
+	int i, len = snprintf(path, MAX_PATH, "%s", prefix);
+	for (i = 0; i < n && len < MAX_PATH; i++)
+		len += snprintf(path + len, (size_t)(MAX_PATH - len), "%s%s",
+		                i ? sep : "", list[i]->id);
+	if (len < MAX_PATH)
+		snprintf(path + len, (size_t)(MAX_PATH - len), "%s", suffix);
+}
+
+static enum result binance_ticker(struct coin **list, int n)
+{
+	char path[MAX_PATH], id[32];
+	const char *p, *end;
+	int i, status;
+
+	join_ids(path, "/api/v3/ticker/24hr?type=MINI&symbols=%5B%22",
+	         "%22,%22", "%22%5D", list, n);
+	status = http_get(SRC_BINANCE, path, &p);
 	if (status == 400 || status == 403 || status == 451)
 		return E_NOTFOUND;
 	if (status != 200)
-		return http_error(c, status, "Binance");
-	end = b + strlen(b);
-	price = json_num(b, end, "lastPrice");
-	/* Delisted pairs keep answering with their final, long outdated price. */
-	if (!valid_price(price) ||
-	    json_num(b, end, "closeTime") / 1000 < (double)time(NULL) - 86400)
-		return E_NOTFOUND;
-	open = json_num(b, end, "openPrice");
-	c->price = price;
-	c->change = open > 0 ? (price / open - 1) * 100 : 0;
-	c->high = json_num(b, end, "highPrice");
-	c->low = json_num(b, end, "lowPrice");
-	c->volume = json_num(b, end, "quoteVolume");
-	c->updated = time(NULL);
+		return http_error(SRC_BINANCE, status);
+	for (p += *p == '['; *p == '{'; p = end + (*end == ',')) {
+		end = json_skip(p);
+		if (!json_str(p, end, "symbol", id, sizeof id))
+			continue;
+		for (i = 0; i < n; i++) {
+			struct coin *c = list[i];
+			double price = json_num(p, end, "lastPrice");
+			double open = json_num(p, end, "openPrice");
+			/* Delisted pairs keep answering with their last price. */
+			if (strcmp(id, c->id) || !valid_price(price) ||
+			    json_num(p, end, "closeTime") / 1000 <
+			    (double)time(NULL) - 86400)
+				continue;
+			set_price(c, price, json_num(p, end, "highPrice"),
+			          json_num(p, end, "lowPrice"),
+			          json_num(p, end, "quoteVolume"));
+			c->change = open > 0 ? (price / open - 1) * 100
+			                     : __builtin_nan("");
+		}
+	}
 	return OK;
 }
 
-static struct point *series_alloc(struct series *s, int cap)
+/* Kraken reports errors inside a 200 reply. Returns the result object. */
+static enum result kraken_get(const char *path, const char **p)
 {
-	if (!s->v)
-		s->v = malloc((size_t)cap * sizeof *s->v);
-	return s->v;
-}
+	const char *end, *err;
+	int status = http_get(SRC_KRAKEN, path, p);
 
-static enum result binance_history(struct coin *c, int r)
-{
-	const struct range *rg = &ranges[r];
-	struct series *s = &c->s[r];
-	int cap = rg->limit + 1, n, status;
-	int64_t now = time(NULL);
-	char path[160];
-	const char *p;
-
-	n = snprintf(path, sizeof path, "/api/v3/klines?symbol=%s&interval=%s&limit=%d",
-	             c->id, rg->interval, rg->limit);
-	/* Fetch only new candles when the old ones are still usable. */
-	if (s->n && now - s->v[s->n - 1].t < (int64_t)rg->limit * rg->step)
-		snprintf(path + n, sizeof path - (size_t)n, "&startTime=%lld",
-		         (long long)(s->v[s->n - 1].t - rg->step) * 1000);
-	else
-		s->n = 0;
-	status = http_get(BINANCE_HOST, path, &p);
 	if (status != 200)
-		return http_error(c, status, "Binance");
-	if (!series_alloc(s, cap)) {
-		fail(c, "out of memory");
+		return http_error(SRC_KRAKEN, status);
+	end = *p + strlen(*p);
+	err = json_find(*p, end, "error");
+	if (err && err[0] == '[' && err[1] != ']') {
+		if (strstr(err, "Unknown asset pair"))
+			return E_NOTFOUND;
+		if (strstr(err, "limit") || strstr(err, "Too many"))
+			return http_error(SRC_KRAKEN, 429);
+		fail("Kraken: request failed");
 		return E_FAIL;
 	}
-	p += *p == '[';
-	while ((p = strchr(p, '['))) {
+	*p = json_find(*p, end, "result");
+	if (!*p || **p != '{') {
+		fail("Kraken: unexpected reply");
+		return E_FAIL;
+	}
+	return OK;
+}
+
+/* Element i of the array stored under key. */
+static double json_item(const char *p, const char *end, const char *key, int i)
+{
+	double v = 0;
+	p = json_find(p, end, key);
+	if (!p || *p != '[')
+		return 0;
+	for (p++; p && i >= 0; i--)
+		p = json_value(p, &v);
+	return p ? v : 0;
+}
+
+/* Kraken has no 24h change, so look the old price up in the 24h candles. */
+static void kraken_change(struct coin *c)
+{
+	const struct series *s = &c->s[R_24H];
+	int64_t from = (int64_t)time(NULL) - 86400;
+	int i = 0;
+
+	while (i < s->n && s->v[i].t <= from)
+		i++;
+	c->change = i < s->n ? (c->price / (double)s->v[i].o - 1) * 100
+	                     : __builtin_nan("");
+}
+
+static enum result kraken_ticker(struct coin **list, int n)
+{
+	char path[MAX_PATH];
+	const char *p, *q, *end;
+	enum result r;
+	int i;
+
+	join_ids(path, "/0/public/Ticker?pair=", ",", "", list, n);
+	if ((r = kraken_get(path, &p)) != OK)
+		return r;
+	if (n == 1 && p[1] == '"') { /* learn the canonical name, e.g. XXBTZEUR */
+		char id[32];
+		size_t len = strcspn(p + 2, "\"");
+		if (len < sizeof id) {
+			memcpy(id, p + 2, len);
+			id[len] = 0;
+			if (is_word(id, ""))
+				strcpy(list[0]->id, id);
+		}
+	}
+	end = json_skip(p);
+	for (i = 0; i < n; i++) {
+		struct coin *c = list[i];
+		const char *qend;
+		double price;
+		q = json_find(p, end, c->id);
+		if (!q || *q != '{')
+			continue;
+		qend = json_skip(q);
+		price = json_item(q, qend, "c", 0);
+		if (!valid_price(price) || json_item(q, qend, "t", 1) < 1)
+			continue; /* no trades in 24 hours */
+		set_price(c, price, json_item(q, qend, "h", 1),
+		          json_item(q, qend, "l", 1),
+		          json_item(q, qend, "v", 1) * json_item(q, qend, "p", 1));
+		kraken_change(c);
+	}
+	return OK;
+}
+
+static enum result gecko_ticker(struct coin **list, int n)
+{
+	char path[MAX_PATH], prefix[80], cc[12], id[80], sym[16];
+	const char *p, *end;
+	int i, status;
+
+	to_case(cc, sizeof cc, currency, 0);
+	snprintf(prefix, sizeof prefix,
+	         "/api/v3/coins/markets?vs_currency=%s&ids=", cc);
+	join_ids(path, prefix, ",", "", list, n);
+	status = http_get(SRC_GECKO, path, &p);
+	if (status == 400 || status == 404)
+		return E_NOTFOUND;
+	if (status != 200)
+		return http_error(SRC_GECKO, status);
+	for (p += *p == '['; *p == '{'; p = end + (*end == ',')) {
+		end = json_skip(p);
+		if (!json_str(p, end, "id", id, sizeof id))
+			continue;
+		for (i = 0; i < n; i++) {
+			struct coin *c = list[i];
+			double price = json_num(p, end, "current_price");
+			if (strcmp(id, c->id) || !valid_price(price))
+				continue;
+			set_price(c, price, json_num(p, end, "high_24h"),
+			          json_num(p, end, "low_24h"),
+			          json_num(p, end, "total_volume"));
+			c->change = json_num(p, end, "price_change_percentage_24h");
+			c->mcap = json_num(p, end, "market_cap");
+			json_str(p, end, "name", c->name, sizeof c->name);
+			if (json_str(p, end, "symbol", sym, sizeof sym))
+				to_case(c->sym, sizeof c->sym, sym, 1);
+		}
+	}
+	return OK;
+}
+
+static enum result fetch_prices(enum source src, struct coin **list, int n)
+{
+	int i;
+	for (i = 0; i < n; i++)
+		list[i]->got = 0;
+	return src == SRC_BINANCE ? binance_ticker(list, n)
+	     : src == SRC_KRAKEN ? kraken_ticker(list, n)
+	     : gecko_ticker(list, n);
+}
+
+static int series_alloc(struct series *s)
+{
+	if (!s->v)
+		s->v = malloc((MAX_POINTS + 1) * sizeof *s->v);
+	if (!s->v)
+		fail("out of memory");
+	return s->v != NULL;
+}
+
+/* Binance and Kraken: download candles, only the new ones when possible. */
+static enum result candle_history(struct coin *c, int r)
+{
+	const struct range *rg = &ranges[r];
+	const int kraken = c->src == SRC_KRAKEN;
+	const int step = kraken ? rg->kraken_step : rg->step;
+	const int limit = (int)((int64_t)rg->step * rg->limit / step);
+	struct series *s = &c->s[r];
+	int64_t now = time(NULL), since;
+	char path[MAX_PATH];
+	const char *p;
+
+	if (!series_alloc(s))
+		return E_FAIL;
+	s->step = step;
+	if (s->n && now - s->v[s->n - 1].t < (int64_t)limit * step) {
+		since = s->v[s->n - 1].t - step;
+	} else {
+		s->n = 0;
+		since = now - (int64_t)(limit + 1) * step;
+	}
+	if (kraken) {
+		enum result res;
+		snprintf(path, sizeof path,
+		         "/0/public/OHLC?pair=%s&interval=%d&since=%lld",
+		         c->id, step / 60, (long long)since - 1);
+		if ((res = kraken_get(path, &p)) != OK) {
+			if (res == E_NOTFOUND)
+				fail("Kraken: no history");
+			return E_FAIL;
+		}
+		p = json_find(p, p + strlen(p), c->id);
+	} else {
+		int status;
+		snprintf(path, sizeof path, "/api/v3/klines?symbol=%s&interval=%s"
+		         "&limit=%d&startTime=%lld", c->id, rg->interval,
+		         MAX_POINTS, (long long)since * 1000);
+		status = http_get(SRC_BINANCE, path, &p);
+		if (status != 200)
+			return http_error(SRC_BINANCE, status);
+	}
+	if (p)
+		p += *p == '[';
+	while (p && (p = strchr(p, '['))) {
 		double f[5]; /* open time, open, high, low, close */
 		struct point pt;
 		int i;
@@ -615,24 +836,22 @@ static enum result binance_history(struct coin *c, int r)
 			p = json_value(p, &f[i]);
 		if (!p)
 			break;
+		if (!kraken)
+			f[0] /= 1000;
 		if (!valid_time(f[0]) || !valid_price(f[1]) || !valid_price(f[2]) ||
 		    !valid_price(f[3]) || !valid_price(f[4]))
 			continue;
-		pt = (struct point){ (int64_t)(f[0] / 1000) + rg->step, f[4],
-		                     (float)f[2], (float)f[3] };
-		if (!s->n) /* start the line from the first candle's open */
-			s->v[s->n++] = (struct point){ pt.t - rg->step, f[1],
-			                               (float)f[1], (float)f[1] };
-		if (pt.t < s->v[s->n - 1].t)
+		pt = (struct point){ (int64_t)f[0] + step, f[4],
+		                     (float)f[1], (float)f[2], (float)f[3] };
+		if (s->n && pt.t < s->v[s->n - 1].t)
 			continue;
-		if (pt.t > s->v[s->n - 1].t) {
-			if (s->n == cap)
+		if (!s->n || pt.t > s->v[s->n - 1].t) {
+			if (s->n > limit || s->n > MAX_POINTS)
 				memmove(s->v, s->v + 1, (size_t)--s->n * sizeof *s->v);
 			s->n++;
 		}
 		s->v[s->n - 1] = pt;
 	}
-	s->fetched = mono_ms();
 	return OK;
 }
 
@@ -648,9 +867,9 @@ static enum result gecko_find(struct coin *c)
 		return OK;
 	}
 	snprintf(path, sizeof path, "/api/v3/search?query=%s", lower);
-	status = http_get(GECKO_HOST, path, &p);
+	status = http_get(SRC_GECKO, path, &p);
 	if (status != 200)
-		return http_error(c, status, "CoinGecko");
+		return http_error(SRC_GECKO, status);
 	p = json_find(p, p + strlen(p), "coins");
 	if (!p || *p != '[')
 		return E_NOTFOUND;
@@ -666,58 +885,29 @@ static enum result gecko_find(struct coin *c)
 	return E_NOTFOUND;
 }
 
-static enum result gecko_ticker(struct coin *c)
-{
-	char path[200], cc[12], sym[16];
-	const char *b, *end;
-	double price;
-	int status;
-
-	to_case(cc, sizeof cc, currency, 0);
-	snprintf(path, sizeof path, "/api/v3/coins/markets?vs_currency=%s&ids=%s",
-	         cc, c->id);
-	status = http_get(GECKO_HOST, path, &b);
-	if (status == 400 || status == 404)
-		return E_NOTFOUND;
-	if (status != 200)
-		return http_error(c, status, "CoinGecko");
-	end = b + strlen(b);
-	price = json_num(b, end, "current_price");
-	if (!valid_price(price))
-		return E_NOTFOUND;
-	if (json_str(b, end, "symbol", sym, sizeof sym))
-		to_case(c->sym, sizeof c->sym, sym, 1);
-	json_str(b, end, "name", c->name, sizeof c->name);
-	c->price = price;
-	c->change = json_num(b, end, "price_change_percentage_24h");
-	c->high = json_num(b, end, "high_24h");
-	c->low = json_num(b, end, "low_24h");
-	c->volume = json_num(b, end, "total_volume");
-	c->mcap = json_num(b, end, "market_cap");
-	c->updated = time(NULL);
-	return OK;
-}
-
 static enum result gecko_history(struct coin *c, int r)
 {
 	struct series *s = &c->s[r];
 	char path[200], cc[12];
 	const char *p, *q, *end;
-	int64_t from = r == R_1H ? (int64_t)time(NULL) - 3600 : 0;
+	int64_t from = r == R_1H ? (int64_t)time(NULL) - 3900 : 0, first = 0;
 	int status, count = 0, stride, k = 0;
+	double prev = 0;
 
 	to_case(cc, sizeof cc, currency, 0);
 	snprintf(path, sizeof path,
 	         "/api/v3/coins/%s/market_chart?vs_currency=%s&days=%d",
 	         c->id, cc, ranges[r].days);
-	status = http_get(GECKO_HOST, path, &p);
+	status = http_get(SRC_GECKO, path, &p);
 	if (status != 200)
-		return http_error(c, status, "CoinGecko");
+		return http_error(SRC_GECKO, status);
 	p = json_find(p, p + strlen(p), "prices");
-	if (!p || *p != '[' || !series_alloc(s, MAX_POINTS + 1)) {
-		fail(c, "CoinGecko: unexpected reply");
+	if (!p || *p != '[') {
+		fail("CoinGecko: unexpected reply");
 		return E_FAIL;
 	}
+	if (!series_alloc(s))
+		return E_FAIL;
 	end = json_skip(p);
 	for (q = ++p; q < end; q++)
 		count += *q == '[';
@@ -727,47 +917,156 @@ static enum result gecko_history(struct coin *c, int r)
 		double t, v;
 		struct point *pt;
 		const char *e = json_value(++p, &t);
-		if (!e || !(e = json_value(e, &v)) || !valid_price(v) ||
-		    !valid_time(t) || t / 1000 < (double)from ||
-		    (s->n && (int64_t)(t / 1000) < s->v[s->n - 1].t))
+		if (!e || !(e = json_value(e, &v)) || !valid_price(v))
 			continue;
+		t /= 1000;
+		if (!valid_time(t) || t < (double)from ||
+		    (s->n && (int64_t)t < s->v[s->n - 1].t))
+			continue;
+		if (prev <= 0) { /* the first sample opens the first point */
+			prev = v;
+			first = (int64_t)t;
+			continue;
+		}
 		if (k++ % stride == 0) {
 			if (s->n > MAX_POINTS)
 				break;
 			pt = &s->v[s->n++];
-			pt->h = pt->l = (float)v;
+			pt->o = pt->h = pt->l = (float)prev;
 		}
 		pt = &s->v[s->n - 1];
-		pt->t = (int64_t)(t / 1000);
-		pt->c = v;
+		pt->t = (int64_t)t;
+		pt->c = prev = v;
 		if ((float)v > pt->h)
 			pt->h = (float)v;
 		if ((float)v < pt->l)
 			pt->l = (float)v;
 	}
-	s->fetched = mono_ms();
+	if (s->n)
+		s->step = (int)((s->v[s->n - 1].t - first) / s->n);
+	if (s->step < 1)
+		s->step = 1;
 	return OK;
 }
 
-/* Prefer Binance (live trades); fall back to CoinGecko (nearly every coin). */
+/* Find the first source that knows the coin and get its price. */
 static enum result resolve(struct coin *c)
 {
-	enum result r = E_NOTFOUND;
+	enum result r, worst = E_NOTFOUND;
+	enum source src;
 
-	if (!strchr(c->arg, '-')) {
-		snprintf(c->id, sizeof c->id, "%s%s", c->arg,
-		         strcmp(currency, "USD") ? currency : "USDT");
-		r = binance_ticker(c, c->id);
-		if (r == OK) {
-			c->src = SRC_BINANCE;
+	for (src = SRC_BINANCE; src < NSOURCES && !quit; src++) {
+		if (src == SRC_GECKO) {
+			r = gecko_find(c);
+		} else if (strchr(c->arg, '-')) {
+			continue;
+		} else {
+			snprintf(c->id, sizeof c->id, "%s%s", c->arg,
+			         src == SRC_BINANCE && !strcmp(currency, "USD")
+			         ? "USDT" : currency);
+			r = OK;
+		}
+		if (r == OK)
+			r = fetch_prices(src, &c, 1);
+		if (r == OK && c->got) {
+			c->src = src;
 			return OK;
 		}
+		if (r == E_FAIL) {
+			worst = E_FAIL;
+			if (!c->fails) /* try the same source again first */
+				break;
+		}
 	}
-	if (quit || (r == E_FAIL && !c->fails))
-		return r;
-	if ((r = gecko_find(c)) == OK && (r = gecko_ticker(c)) == OK)
-		c->src = SRC_GECKO;
-	return r;
+	return worst;
+}
+
+/* --------------------------------------------------------------- scheduling */
+
+static const char *clock_text(int64_t when, char *out, size_t size)
+{
+	time_t t = (time_t)when;
+	struct tm tm;
+	localtime_r(&t, &tm);
+	strftime(out, size, "%H:%M:%S", &tm);
+	return out;
+}
+
+static int beyond_limit(const struct coin *c)
+{
+	if (!c->updated)
+		return 0;
+	if (c->above > 0 && c->price >= c->above)
+		return 1;
+	return c->below > 0 && c->price <= c->below ? -1 : 0;
+}
+
+static void check_alert(struct coin *c)
+{
+	int hit = beyond_limit(c);
+
+	if (hit && hit != c->alert) {
+		char stamp[12];
+		bell = 1;
+		snprintf(alert_text, sizeof alert_text, "ALERT %s %s %g at %s",
+		         c->sym, hit > 0 ? "above" : "below",
+		         hit > 0 ? c->above : c->below,
+		         clock_text(c->updated, stamp, sizeof stamp));
+	}
+	/* Re-arm only after a clear retreat, so hovering does not ring twice. */
+	if (hit)
+		c->alert = hit;
+	else if ((c->alert > 0 && c->price < c->above * 0.995) ||
+	         (c->alert < 0 && c->price > c->below * 1.005))
+		c->alert = 0;
+}
+
+static int64_t backoff(int fails)
+{
+	int64_t wait = 2000LL << (fails < 5 ? fails : 5);
+	if (net.retry_after > 0 && net.retry_after <= 3600 &&
+	    wait < net.retry_after * 1000LL)
+		wait = net.retry_after * 1000LL;
+	return mono_ms() + wait;
+}
+
+/* Record the outcome of a price request and schedule the next one. */
+static void settle(struct coin *c, enum result r)
+{
+	dirty = 1;
+	if (quit)
+		return;
+	if (r == OK) {
+		int64_t wait = interval_ms;
+		if (wait < sources[c->src].min_interval)
+			wait = sources[c->src].min_interval;
+		c->next = mono_ms() + wait;
+		c->fails = 0;
+		if (!c->hist_fails)
+			c->error[0] = 0;
+		check_alert(c);
+	} else if (r == E_NOTFOUND) {
+		snprintf(c->error, sizeof c->error, "%s/%s was not found",
+		         c->arg, currency);
+		c->fails = 1;
+		c->next = NEVER;
+	} else {
+		snprintf(c->error, sizeof c->error, "%s", last_error);
+		c->next = backoff(c->fails++);
+	}
+}
+
+/* Coins that are on screen or have an alert are kept up to date. */
+static int wanted(const struct coin *c)
+{
+	return view == V_LIST || c == &coins[cur] || c->above > 0 || c->below > 0;
+}
+
+static int price_due(const struct coin *c)
+{
+	if (once)
+		return !c->updated && !c->fails;
+	return c->next != NEVER && mono_ms() + DUE_SLACK >= c->next;
 }
 
 static int history_due(const struct coin *c, int r)
@@ -777,58 +1076,122 @@ static int history_due(const struct coin *c, int r)
 
 	if (!s->fetched)
 		return 1;
+	if (view == V_LIST)
+		return age >= LIST_HISTORY;
 	if (c->src == SRC_GECKO)
 		return age >= ranges[r].refresh * 1000LL;
 	/* A new candle has started. The floor guards against clock skew. */
 	return age >= 30000 && (!s->n || time(NULL) > s->v[s->n - 1].t);
 }
 
-static void refresh(struct coin *c)
+/* Returns the range whose history should be fetched now, or -1. */
+static int needed_history(const struct coin *c)
 {
-	enum result res = OK;
-	int r = range_sel;
-	int due = mono_ms() >= c->next;
+	const struct series *day = &c->s[R_24H];
 
-	if (!due && (c->fails || !c->src || !history_due(c, r)))
-		return;
-	if (!c->src)
-		res = resolve(c);
-	else if (due)
-		res = c->src == SRC_BINANCE ? binance_ticker(c, c->id)
-		                            : gecko_ticker(c);
-	dirty = 1;
-	if (res == OK && history_due(c, r)) {
-		if (!once)
-			render(); /* show the price while the chart loads */
-		res = c->src == SRC_BINANCE ? binance_history(c, r)
-		                            : gecko_history(c, r);
+	if (!wanted(c) || !c->updated || c->fails || mono_ms() < c->hist_next ||
+	    (once && c->hist_fails))
+		return -1;
+	if (!line_mode) {
+		if (view == V_LIST && history_due(c, R_24H))
+			return R_24H;
+		if (view == V_CHART && c == &coins[cur] && history_due(c, range_sel))
+			return range_sel;
+	}
+	/* kraken_change() needs candles, but they stay useful for hours. */
+	if (c->src == SRC_KRAKEN &&
+	    (!day->fetched || mono_ms() - day->fetched > CHANGE_MAXAGE))
+		return R_24H;
+	return -1;
+}
+
+static void forget_source(struct coin *c)
+{
+	int r;
+	for (r = 0; r < NRANGES; r++) {
+		c->s[r].n = 0;
+		c->s[r].fetched = 0;
+	}
+	c->src = SRC_NONE;
+	c->next = 0;
+}
+
+/*
+ * Make at most one round of requests. Returns 0 when there is nothing to do,
+ * so the caller can react to keys between rounds.
+ */
+static int work(void)
+{
+	struct coin *list[MAX_COINS], *c;
+	enum source src;
+	enum result res;
+	int i, n, r, due;
+
+	for (c = coins; c < coins + ncoins; c++)
+		if (wanted(c) && !c->src && price_due(c)) {
+			settle(c, resolve(c));
+			return 1;
+		}
+
+	/* One request covers every coin of a source. */
+	for (src = SRC_BINANCE; src < NSOURCES; src++) {
+		for (n = due = 0, c = coins; c < coins + ncoins; c++)
+			if (c->src == src && wanted(c)) {
+				list[n++] = c;
+				due |= price_due(c);
+			}
+		if (!due)
+			continue;
+		res = fetch_prices(src, list, n);
+		if (res == OK)
+			fail("%s: no current price", sources[src].name);
+		for (i = 0; i < n; i++) {
+			if (res == E_NOTFOUND) /* some pair vanished: look again */
+				forget_source(list[i]);
+			else
+				settle(list[i], list[i]->got ? OK : E_FAIL);
+		}
+		return 1;
+	}
+
+	for (c = coins; c < coins + ncoins; c++) {
+		if ((r = needed_history(c)) < 0)
+			continue;
+		res = c->src == SRC_GECKO ? gecko_history(c, r)
+		                          : candle_history(c, r);
 		dirty = 1;
+		if (quit)
+			return 1;
+		if (res == OK) {
+			c->s[r].fetched = mono_ms();
+			c->hist_fails = 0;
+			c->error[0] = 0;
+			if (c->src == SRC_KRAKEN)
+				kraken_change(c);
+		} else {
+			snprintf(c->error, sizeof c->error, "%s", last_error);
+			c->hist_next = backoff(c->hist_fails++);
+		}
+		return 1;
 	}
-	if (quit)
-		return;
-	if (res == OK) {
-		int64_t wait = interval_ms;
-		if (c->src == SRC_GECKO && wait < GECKO_MIN_MS)
-			wait = GECKO_MIN_MS;
-		c->fails = 0;
-		c->error[0] = 0;
-		if (due)
-			c->next = mono_ms() + wait;
-	} else if (res == E_NOTFOUND && !c->src) {
-		fail(c, "%s/%s was not found", c->arg, currency);
-		c->fails = 1;
-		c->next = INT64_MAX;
-	} else {
-		int64_t wait = 2000LL << (c->fails < 5 ? c->fails : 5);
-		if (res == E_NOTFOUND)
-			fail(c, "no current price available");
-		if (net.retry_after > 0 && net.retry_after <= 3600 &&
-		    wait < net.retry_after * 1000LL)
-			wait = net.retry_after * 1000LL;
-		net.retry_after = 0;
-		c->fails++;
-		c->next = mono_ms() + wait;
+	return 0;
+}
+
+/* Milliseconds until work() has something to do again. */
+static int64_t idle_time(void)
+{
+	int64_t now = mono_ms(), next = now + 3600000;
+	const struct coin *c;
+
+	for (c = coins; c < coins + ncoins; c++) {
+		if (!wanted(c))
+			continue;
+		if (c->next < next)
+			next = c->next;
+		if (c->hist_fails && c->hist_next > now && c->hist_next < next)
+			next = c->hist_next;
 	}
+	return next - now;
 }
 
 /* ----------------------------------------------------------------- drawing */
@@ -840,6 +1203,7 @@ static void refresh(struct coin *c)
 #define YELLOW "33"
 #define CYAN   "1;36"
 #define INVERT "7"
+#define ALERT  "1;7;33"
 
 static char frame[512 << 10]; /* pages are only touched when needed */
 static size_t flen;
@@ -985,25 +1349,37 @@ static void put_price(const char *code, double v)
 	put(code, fmt_price(tmp, sizeof tmp, v, price_decimals(v)));
 }
 
+static const char *fmt_big(char *out, size_t size, double v)
+{
+	static const struct { double size; const char *unit; } units[] = {
+		{ 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" }, { 1, "" },
+	};
+	int i = 0;
+	while (i < 4 && v < units[i].size)
+		i++;
+	snprintf(out, size, "%.2f%s", v / units[i].size, units[i].unit);
+	return out;
+}
+
 static void put_big(const char *code, double v)
 {
-	const char *unit = "";
-	if (v >= 1e12)
-		v /= 1e12, unit = "T";
-	else if (v >= 1e9)
-		v /= 1e9, unit = "B";
-	else if (v >= 1e6)
-		v /= 1e6, unit = "M";
-	else if (v >= 1e3)
-		v /= 1e3, unit = "K";
-	putf(code, "%.2f%s", v, unit);
+	char tmp[64];
+	put(code, fmt_big(tmp, sizeof tmp, v));
 }
 
 static void put_change(double pct)
 {
 	int up = pct >= 0;
-	putf(up ? GREEN : RED, "%s %+.2f%%",
-	     unicode ? (up ? "▲" : "▼") : (up ? "^" : "v"), pct);
+	if (__builtin_isnan(pct))
+		put(DIM, "--");
+	else
+		putf(up ? GREEN : RED, "%s %+.2f%%",
+		     unicode ? (up ? "▲" : "▼") : (up ? "^" : "v"), pct);
+}
+
+static int change_width(double pct)
+{
+	return __builtin_isnan(pct) ? 2 : snprintf(NULL, 0, "%+.2f%%", pct) + 2;
 }
 
 static double nice_step(double raw)
@@ -1055,44 +1431,128 @@ static void draw_time_axis(int64_t t0, int64_t t1, int w)
 	}
 }
 
-/*
- * Line chart on a sub-cell grid: 2x4 dots per cell using Braille patterns,
- * or 1x2 with plain ASCII.
- */
-static void draw_chart(const struct coin *c, const struct series *s, int h)
+/* Map a value to a row of n, 0 at the top. */
+static int ypos(double v, double lo, double hi, int n)
 {
-	static unsigned char cells[MAX_ROWS * MAX_COLS];
-	static double label[MAX_ROWS];
-	static const unsigned char bits[2][4] = { { 0x01, 0x02, 0x04, 0x40 },
-	                                          { 0x08, 0x10, 0x20, 0x80 } };
-	const int sx = unicode ? 2 : 1, sy = unicode ? 4 : 2;
+	int y = (int)((hi - v) / (hi - lo) * (n - 1) + 0.5);
+	return y < 0 ? 0 : y >= n ? n - 1 : y;
+}
+
+/*
+ * The line as drawn: the first point's open, all closes before t1, and the
+ * live price at t1 in place of the candle that is still open.
+ */
+static struct { int64_t t; double c; } line[MAX_POINTS + 3];
+static int line_len;
+
+static void build_line(const struct coin *c, const struct series *s,
+                       double *lo, double *hi)
+{
 	/*
 	 * Round the right edge up to the candle size: the axis then stands still
 	 * between candles and a price tick only redraws the rows it touches.
 	 */
-	const int snap = ranges[range_sel].step < 86400
-	                 ? ranges[range_sel].step : 86400;
-	int64_t t0 = s->v[0].t, t1 = (c->updated / snap + 1) * snap;
-	double lo = c->price, hi = lo, step, tick;
-	const char *color = c->price >= s->v[0].c ? GREEN : RED;
-	int m = 0, i, x, y, w, dw, dh, dec, width, prev = -1, price_row;
+	const int snap = s->step < 86400 ? s->step : 86400;
+	const int64_t t1 = (c->updated / snap + 1) * snap;
+	int i, n = 0;
+
+	line[n].t = s->v[0].t - s->step;
+	line[n++].c = (double)s->v[0].o;
+	if (line[0].t >= t1)
+		line[0].t = t1 - 1;
+	for (i = 0; i < s->n && s->v[i].t < t1; i++) {
+		line[n].t = s->v[i].t;
+		line[n++].c = s->v[i].c;
+	}
+	line[n].t = t1;
+	line[n++].c = c->price;
+	line_len = n;
+	*lo = *hi = c->price;
+	for (i = 0; i < n; i++) {
+		if (line[i].c < *lo)
+			*lo = line[i].c;
+		if (line[i].c > *hi)
+			*hi = line[i].c;
+	}
+	if (*hi - *lo < *hi * 1e-6) {
+		*lo -= *hi * 0.005;
+		*hi += *hi * 0.005;
+	}
+}
+
+/* Dots per cell: Braille patterns give 2x4, plain ASCII 1x2. */
+static unsigned char cells[MAX_ROWS * MAX_COLS];
+
+static void raster_line(double lo, double hi, int w, int h)
+{
+	static const unsigned char bits[2][4] = { { 0x01, 0x02, 0x04, 0x40 },
+	                                          { 0x08, 0x10, 0x20, 0x80 } };
+	const int sx = unicode ? 2 : 1, sy = unicode ? 4 : 2;
+	const int dw = w * sx, dh = h * sy;
+	const double t0 = (double)line[0].t;
+	const double span = (double)line[line_len - 1].t - t0;
+	int i = 0, x, y, prev = -1;
+
+	memset(cells, 0, (size_t)(w * h));
+	for (x = 0; x < dw; x++) {
+		double tx = t0 + span * x / (dw - 1);
+		double v, a = hi, b = lo;
+		int top, bottom;
+		/* Include every point this column covers so spikes survive. */
+		while (i < line_len && (double)line[i].t <= tx) {
+			if (line[i].c < a)
+				a = line[i].c;
+			if (line[i].c > b)
+				b = line[i].c;
+			i++;
+		}
+		if (i == 0 || i == line_len || x == dw - 1) {
+			v = line[i ? line_len - 1 : 0].c;
+		} else {
+			double pt = (double)line[i - 1].t, dt = (double)line[i].t - pt;
+			v = line[i - 1].c + (line[i].c - line[i - 1].c) * (tx - pt) / dt;
+		}
+		a = v < a ? v : a;
+		b = v > b ? v : b;
+		top = ypos(b, lo, hi, dh);
+		bottom = ypos(a, lo, hi, dh);
+		if (prev >= 0 && prev < top - 1)
+			top = prev + 1;
+		if (prev > bottom + 1)
+			bottom = prev - 1;
+		for (y = top; y <= bottom; y++)
+			cells[y / sy * w + x / sx] |= bits[x % sx][y % sy];
+		prev = ypos(v, lo, hi, dh);
+	}
+}
+
+static void put_line_row(int y, int w, const char *color, int grid)
+{
+	int x;
+	for (x = 0; x < w; x++) {
+		unsigned b = cells[y * w + x];
+		if (!b) {
+			int dot = grid && x % 4 == 0;
+			put(dot ? DIM : NULL, !dot ? " " : unicode ? "·" : ".");
+		} else if (unicode) {
+			char u[4] = { (char)0xE2, (char)(0xA0 | b >> 6),
+			              (char)(0x80 | (b & 0x3F)), 0 };
+			put(color, u);
+		} else {
+			put(color, b == 1 ? "'" : b == 2 ? "," : "|");
+		}
+	}
+}
+
+/* Draws h rows and the time axis below them. */
+static void draw_chart(const struct coin *c, const struct series *s, int h)
+{
+	static double label[MAX_ROWS];
+	double lo, hi, step, tick;
+	int y, w, dec, width, price_row;
 	char tmp[80];
 
-	/* The newest candle is still open; the live price takes its place. */
-	while (m < s->n && s->v[m].t < t1) {
-		if (s->v[m].c < lo)
-			lo = s->v[m].c;
-		if (s->v[m].c > hi)
-			hi = s->v[m].c;
-		m++;
-	}
-	if (!m)
-		return;
-	if (hi - lo < hi * 1e-6) {
-		lo -= hi * 0.005;
-		hi += hi * 0.005;
-	}
-
+	build_line(c, s, &lo, &hi);
 	step = nice_step((hi - lo) / (h / 3 > 2 ? h / 3 : 2));
 	/* Leave a little slack so that a new high or low rarely rescales. */
 	tick = step / 5;
@@ -1106,73 +1566,20 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	w = cols - width - 3;
 	if (w < 8)
 		return;
-	dw = w * sx;
-	dh = h * sy;
-#define YPOS(v) ((int)((hi - (v)) / (hi - lo) * (dh - 1) + 0.5))
 
-	memset(cells, 0, (size_t)(w * h));
-	for (i = 0, x = 0; x < dw; x++) {
-		double tx = (double)t0 + (double)(t1 - t0) * x / (dw - 1);
-		double v, a, b;
-		int top, bottom;
-		/* Include every point this column covers so spikes survive. */
-		a = hi;
-		b = lo;
-		while (i < m && (double)s->v[i].t <= tx) {
-			if (s->v[i].c < a)
-				a = s->v[i].c;
-			if (s->v[i].c > b)
-				b = s->v[i].c;
-			i++;
-		}
-		if (x == dw - 1) {
-			v = c->price;
-		} else {
-			const struct point *p = &s->v[i ? i - 1 : 0];
-			double nt = (double)(i < m ? s->v[i].t : t1);
-			double nv = i < m ? s->v[i].c : c->price;
-			double dt = nt - (double)p->t;
-			v = dt > 0 ? p->c + (nv - p->c) * (tx - (double)p->t) / dt : nv;
-		}
-		a = v < a ? v : a;
-		b = v > b ? v : b;
-		top = YPOS(b);
-		bottom = YPOS(a);
-		if (prev >= 0 && prev < top - 1)
-			top = prev + 1;
-		if (prev > bottom + 1)
-			bottom = prev - 1;
-		for (y = top; y <= bottom; y++)
-			cells[y / sy * w + x / sx] |= bits[x % sx][y % sy];
-		prev = YPOS(v);
-	}
-
+	raster_line(lo, hi, w, h);
 	memset(label, 0, sizeof label);
 	for (tick = (double)(int64_t)(lo / step) * step; tick <= hi; tick += step)
 		if (tick >= lo)
-			label[YPOS(tick) / sy] = tick;
-	price_row = YPOS(c->price) / sy;
+			label[ypos(tick, lo, hi, h)] = tick;
+	price_row = ypos(c->price, lo, hi, h);
 
 	for (y = 0; y < h; y++) {
-		const unsigned char *line = cells + y * w;
 		begin_row();
-		for (x = 0; x < w; x++) {
-			unsigned b = line[x];
-			if (!b) {
-				int grid = label[y] > 0 && x % 4 == 0;
-				put(grid ? DIM : NULL, !grid ? " " : unicode ? "·" : ".");
-			} else if (unicode) {
-				char u[4] = { (char)0xE2, (char)(0xA0 | b >> 6),
-				              (char)(0x80 | (b & 0x3F)), 0 };
-				put(color, u);
-			} else {
-				put(color, b == 1 ? "'" : b == 2 ? "," : "|");
-			}
-		}
+		put_line_row(y, w, c->price >= line[0].c ? GREEN : RED, label[y] > 0);
 		if (y == price_row) {
 			put(NULL, " ");
-			set_sgr(INVERT);
-			putf(INVERT, " %*s ", width,
+			putf(beyond_limit(c) ? ALERT : INVERT, " %*s ", width,
 			     fmt_price(tmp, sizeof tmp, c->price, dec));
 		} else if (label[y] > 0) {
 			putf(DIM, "  %*s", width,
@@ -1181,9 +1588,8 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 		end_row();
 	}
 	begin_row();
-	draw_time_axis(t0, t1, w);
+	draw_time_axis(line[0].t, line[line_len - 1].t, w);
 	end_row();
-#undef YPOS
 }
 
 static void update_size(void)
@@ -1201,19 +1607,22 @@ static void update_size(void)
 	}
 }
 
+static const char *quote_name(const struct coin *c)
+{
+	return c->src == SRC_BINANCE && !strcmp(currency, "USD") ? "USDT"
+	                                                         : currency;
+}
+
 static void draw_header(const struct coin *c)
 {
-	const char *quote = c->src == SRC_BINANCE && !strcmp(currency, "USD")
-	                    ? "USDT" : currency;
 	char right[48], stamp[12];
-	time_t t = (time_t)c->updated;
-	struct tm tm;
 	int i, n;
 
 	if (ncoins > 1) {
 		begin_row();
 		for (i = 0; i < ncoins; i++)
-			putf(i == cur ? INVERT : DIM, " %s ", coins[i].sym);
+			putf(i == cur ? INVERT : beyond_limit(&coins[i]) ? YELLOW : DIM,
+			     " %s ", coins[i].sym);
 		end_row();
 	}
 
@@ -1223,16 +1632,14 @@ static void draw_header(const struct coin *c)
 		end_row();
 		return;
 	}
-	putf(CYAN, " %s/%s", c->sym, quote);
+	putf(CYAN, " %s/%s", c->sym, quote_name(c));
 	put(NULL, "  ");
-	put_price(BOLD, c->price);
+	put_price(beyond_limit(c) ? ALERT : BOLD, c->price);
 	put(NULL, "  ");
 	put_change(c->change);
 	put(DIM, " 24h");
-	localtime_r(&t, &tm);
-	strftime(stamp, sizeof stamp, "%H:%M:%S", &tm);
-	n = snprintf(right, sizeof right, "%s %s",
-	             c->src == SRC_BINANCE ? "Binance" : "CoinGecko", stamp);
+	n = snprintf(right, sizeof right, "%s %s", sources[c->src].name,
+	             clock_text(c->updated, stamp, sizeof stamp));
 	if (col + n + 3 <= cols) {
 		pad_to(cols - n - 1);
 		put(DIM, right);
@@ -1280,7 +1687,7 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 				lo = s->v[i].l;
 		}
 		put(NULL, "  ");
-		put_change((c->price / s->v[0].c - 1) * 100);
+		put_change((c->price / (double)s->v[0].o - 1) * 100);
 		if (col + 34 <= cols) {
 			put(DIM, "  High ");
 			put_price(NULL, hi);
@@ -1288,6 +1695,122 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 			put_price(NULL, lo);
 		}
 	}
+	end_row();
+}
+
+/* One block of rows per coin; taller terminals get taller sparklines. */
+static void draw_list(int last)
+{
+	int i, y, first, fit, height, spark, pair_w = 4, price_w = 5, vol_w, w;
+	int64_t newest = 0;
+	char tmp[80];
+
+	for (i = 0; i < ncoins; i++) {
+		const struct coin *c = &coins[i];
+		int n = (int)(strlen(c->sym) + strlen(quote_name(c))) + 1;
+		if (n > pair_w)
+			pair_w = n;
+		if (!c->updated)
+			continue;
+		n = (int)strlen(fmt_price(tmp, sizeof tmp, c->price,
+		                          price_decimals(c->price)));
+		if (n > price_w)
+			price_w = n;
+		if (c->updated > newest)
+			newest = c->updated;
+	}
+	vol_w = cols >= 64 ? 9 : 0;
+	w = cols - pair_w - price_w - vol_w - 20;
+	if (w > 60)
+		w = 60;
+
+	begin_row();
+	putf(DIM, " %-*s  %*s  %10s", pair_w, "COIN", price_w, "PRICE", "24H");
+	if (vol_w)
+		putf(DIM, "%*s", vol_w, "VOLUME");
+	if (w >= 8)
+		put(DIM, "   LAST 24 HOURS");
+	if (newest && col + 11 <= cols) {
+		pad_to(cols - 9);
+		put(DIM, clock_text(newest, tmp, sizeof tmp));
+	}
+	end_row();
+
+	height = (last - row) / ncoins;
+	height = height < 1 ? 1 : height > 3 ? 3 : height;
+	spark = height > 1 ? height - 1 : 1; /* the rest is spacing */
+	fit = (last - row) / height;
+	first = cur >= fit ? cur - fit + 1 : 0;
+	for (i = first; i < ncoins && i - first < fit; i++) {
+		const struct coin *c = &coins[i];
+		const struct series *s = &c->s[R_24H];
+		const int plot = c->updated && s->n && w >= 8;
+		double lo, hi;
+
+		if (plot) {
+			build_line(c, s, &lo, &hi);
+			raster_line(lo, hi, w, spark);
+		}
+		for (y = 0; y < height; y++) {
+			begin_row();
+			if (y == 0) {
+				put(NULL, " ");
+				snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
+				putf(i == cur && !once ? INVERT : CYAN, "%-*s", pair_w, tmp);
+				put(NULL, "  ");
+				if (c->updated) {
+					fmt_price(tmp, sizeof tmp, c->price,
+					          price_decimals(c->price));
+					pad_to(col + price_w - (int)strlen(tmp));
+					put(beyond_limit(c) ? ALERT : BOLD, tmp);
+					pad_to(col + 12 - change_width(c->change));
+					put_change(c->change);
+					if (vol_w)
+						putf(NULL, "%*s", vol_w,
+						     fmt_big(tmp, sizeof tmp, c->volume));
+				} else if (c->error[0]) {
+					put(YELLOW, c->error);
+				} else {
+					put(DIM, "...");
+				}
+			}
+			if (plot && y < spark) {
+				pad_to(pair_w + price_w + vol_w + 18);
+				put_line_row(y, w, c->price >= line[0].c ? GREEN : RED, 0);
+			}
+			end_row();
+		}
+	}
+}
+
+static void draw_footer(const struct coin *c)
+{
+	const char *error = c->error;
+	int i;
+
+	/* Coins without a price show their error in the list itself. */
+	if (view == V_LIST)
+		for (i = 0, error = ""; i < ncoins && !*error; i++)
+			if (coins[i].updated)
+				error = coins[i].error;
+
+	begin_row();
+	put(NULL, " ");
+	if (alert_text[0]) {
+		putf(ALERT, " %s ", alert_text);
+		put(NULL, " ");
+	}
+	if (*error)
+		putf(YELLOW, "%s%s", error,
+		     view == V_CHART && c->next == NEVER ? ""
+		                                         : " - retrying, r = now");
+	else if (view == V_LIST)
+		putf(DIM, "%s select  enter chart  r refresh  q quit",
+		     unicode ? "↑/↓" : "up/down");
+	else
+		putf(DIM, "1-7 or %s range  %sr refresh  q quit",
+		     unicode ? "←/→" : "left/right",
+		     ncoins > 1 ? "tab coin  esc list  " : "");
 	end_row();
 }
 
@@ -1306,33 +1829,34 @@ static void render(void)
 	}
 	dirty = 0;
 	row = 0;
-	draw_header(c);
-	if (row < rows)
-		draw_ranges(c, s);
 	last = once ? rows : rows - 1;
-	h = last - row - 1; /* one row for the time axis */
-	if (h >= 3 && s->n && c->updated)
-		draw_chart(c, s, h);
+	if (view == V_LIST) {
+		if (last > 1)
+			draw_list(last);
+	} else {
+		draw_header(c);
+		if (row < rows)
+			draw_ranges(c, s);
+		h = last - row - 1; /* one row for the time axis */
+		if (h >= 3 && s->n && c->updated)
+			draw_chart(c, s, h);
+	}
 	if (once) {
 		write_all(frame, flen);
 		return;
 	}
+	h = (row + last) / 2;
 	while (row < last) {
 		begin_row();
-		if (!s->n && !c->fails && row == last - h / 2 - 1)
+		if (view == V_CHART && !s->n && !c->error[0] && row == h)
 			put(DIM, "  Loading...");
 		end_row();
 	}
-	if (row < rows) {
-		begin_row();
-		if (c->error[0])
-			putf(YELLOW, " %s%s", c->error,
-			     c->next == INT64_MAX ? "" : " - retrying, r = now");
-		else
-			putf(DIM, " 1-7 or %s range  %sr refresh  q quit",
-			     unicode ? "←/→" : "left/right",
-			     ncoins > 1 ? "tab coin  " : "");
-		end_row();
+	if (row < rows)
+		draw_footer(c);
+	if (bell) {
+		bell = 0;
+		emits("\a");
 	}
 	if (flen > 8) { /* more than the opening sequence */
 		emits("\033[?2026l");
@@ -1374,7 +1898,7 @@ static void tui_enter(void)
 
 static void select_range(int r)
 {
-	if (r >= 0 && r < NRANGES && r != range_sel) {
+	if (view == V_CHART && r >= 0 && r < NRANGES && r != range_sel) {
 		range_sel = r;
 		dirty = 1;
 	}
@@ -1388,6 +1912,24 @@ static void select_coin(int delta)
 	}
 }
 
+static void toggle_view(void)
+{
+	if (ncoins > 1) {
+		view = view == V_LIST ? V_CHART : V_LIST;
+		dirty = 1;
+	}
+}
+
+static void retry_now(void)
+{
+	struct coin *c;
+	for (c = coins; c < coins + ncoins; c++) {
+		if (c->next != NEVER)
+			c->next = 0;
+		c->hist_next = 0;
+	}
+}
+
 static void read_keys(void)
 {
 	char k[64];
@@ -1397,6 +1939,10 @@ static void read_keys(void)
 		if (n == 0 || (errno != EINTR && errno != EAGAIN))
 			quit = 1;
 		return;
+	}
+	if (alert_text[0]) { /* any key acknowledges the alert */
+		alert_text[0] = 0;
+		dirty = 1;
 	}
 	for (i = 0; i < n; i++) {
 		char ch = k[i];
@@ -1417,8 +1963,13 @@ static void read_keys(void)
 			select_range(ch - '1');
 		} else if (ch == '\t') {
 			select_coin(1);
-		} else if (ch == 'r' && coins[cur].next != INT64_MAX) {
-			coins[cur].next = 0;
+		} else if (ch == '\r' || ch == '\n') {
+			toggle_view();
+		} else if (ch == 127 || ch == 8 || (ch == 27 && n == 1)) {
+			if (view == V_CHART)
+				toggle_view();
+		} else if (ch == 'r') {
+			retry_now();
 		} else if (ch == 26) {
 			suspend_req = 1;
 		}
@@ -1465,40 +2016,57 @@ static int locale_is_utf8(void)
 	       (!term || strcmp(term, "linux"));
 }
 
-/* -------------------------------------------------------------------- main */
+/* ------------------------------------------------------------------ setup */
 
 static void usage(FILE *f)
 {
-	fputs("Usage: dctick [options] COIN...\n"
+	fputs("Usage: dctick [options] [COIN [coin options]]...\n"
 	      "\n"
 	      "Live cryptocurrency prices and charts in the terminal.\n"
 	      "\n"
 	      "COIN is a ticker such as night or btc, or a CoinGecko id that\n"
-	      "contains a dash, such as midnight-3.\n"
+	      "contains a dash, such as midnight-3. Several coins open as a list.\n"
+	      "Without coins, those in the configuration file are shown.\n"
+	      "\n"
+	      "Coin options, for the coin before them (or else the next one):\n"
+	      "  -a, --above PRICE     alert when the price rises to PRICE\n"
+	      "  -b, --below PRICE     alert when the price falls to PRICE\n"
 	      "\n"
 	      "Options:\n"
 	      "  -r, --range RANGE     1h, 24h, 7d, 30d, 90d, 1y or all (default 24h)\n"
 	      "  -c, --currency CODE   quote currency (default usd)\n"
 	      "  -i, --interval SEC    refresh interval, 1-3600 (default 5)\n"
 	      "  -1, --once            print once and exit\n"
+	      "  -l, --line            print one short line and exit, for status bars\n"
 	      "      --ascii           draw with plain ASCII characters\n"
 	      "      --unicode         draw with Braille characters\n"
 	      "      --no-color        disable colors (also: NO_COLOR)\n"
 	      "  -h, --help            show this help\n"
 	      "  -V, --version         show version\n"
 	      "\n"
-	      "Keys: 1-7 or left/right = range, tab = next coin, r = refresh, q = quit\n",
+	      "Keys: up/down or tab = coin, enter = chart, esc = list,\n"
+	      "      1-7 or left/right = range, r = refresh, q = quit\n"
+	      "\n"
+	      "Configuration: ~/.config/dctick/config (see README)\n",
 	      f);
 }
 
+static const char *config_path; /* set while the file is being read */
+static int config_line;
+
+__attribute__((noreturn))
 static void die(const char *what, const char *arg)
 {
-	fprintf(stderr, "dctick: %s%s%s\nTry 'dctick --help'.\n", what,
-	        arg ? ": " : "", arg ? arg : "");
+	fputs("dctick: ", stderr);
+	if (config_path)
+		fprintf(stderr, "%s:%d: ", config_path, config_line);
+	fprintf(stderr, "%s%s%s\n", what, arg ? ": " : "", arg ? arg : "");
+	if (!config_path)
+		fputs("Try 'dctick --help'.\n", stderr);
 	exit(2);
 }
 
-static void add_coin(const char *s)
+static struct coin *add_coin(const char *s)
 {
 	struct coin *c = &coins[ncoins];
 	if (*s == '$')
@@ -1509,19 +2077,164 @@ static void add_coin(const char *s)
 		die("invalid coin", s);
 	to_case(c->arg, sizeof c->arg, s, 1);
 	to_case(c->sym, sizeof c->sym, s, 1);
+	c->change = __builtin_nan("");
 	ncoins++;
+	return c;
+}
+
+static double parse_number(const char *s)
+{
+	char *end;
+	double v = strtod(s, &end);
+	if (end == s || *end || !valid_price(v))
+		die("invalid number", s);
+	return v;
+}
+
+/* Settings of one coin. Returns 0 if the name is unknown. */
+static int coin_option(struct coin *c, const char *name, const char *value)
+{
+	if (!strcmp(name, "above"))
+		c->above = parse_number(value);
+	else if (!strcmp(name, "below"))
+		c->below = parse_number(value);
+	else
+		return 0;
+	return 1;
+}
+
+/* Fill in settings that c does not have yet. */
+static void inherit_options(struct coin *c, const struct coin *from)
+{
+	if (c->above <= 0)
+		c->above = from->above;
+	if (c->below <= 0)
+		c->below = from->below;
+}
+
+/* Settings shared by the command line and the configuration file. */
+static int global_option(const char *name, const char *value)
+{
+	if (!strcmp(name, "range")) {
+		int r;
+		for (r = 0; r < NRANGES && strcasecmp(value, ranges[r].name); r++)
+			;
+		if (r == NRANGES)
+			die("unknown range", value);
+		range_sel = r;
+	} else if (!strcmp(name, "currency")) {
+		if (!is_word(value, "") || strlen(value) > 8)
+			die("invalid currency", value);
+		to_case(currency, sizeof currency, value, 1);
+	} else if (!strcmp(name, "interval")) {
+		char *end;
+		long n = strtol(value, &end, 10);
+		if (end == value || *end || n < 1 || n > 3600)
+			die("interval must be 1-3600 seconds", value);
+		interval_ms = (int)n * 1000;
+	} else {
+		return 0;
+	}
+	return 1;
+}
+
+/*
+ * "name = value" lines; # starts a comment. A coin line may carry settings:
+ * coin = night above=0.035 below=0.030
+ */
+static void read_config(void)
+{
+	static const char space[] = " \t\r\n";
+	static char path[512];
+	const char *dir = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+	char text[512];
+	FILE *f;
+	int n;
+
+	if (dir && *dir)
+		n = snprintf(path, sizeof path, "%s/dctick/config", dir);
+	else if (home && *home)
+		n = snprintf(path, sizeof path, "%s/.config/dctick/config", home);
+	else
+		return;
+	if (n >= (int)sizeof path || !(f = fopen(path, "re")))
+		return;
+	config_path = path;
+	for (config_line = 1; fgets(text, sizeof text, f); config_line++) {
+		char *name, *value, *word, *save;
+		struct coin *c;
+		size_t len;
+
+		if (!strchr(text, '\n') && !feof(f))
+			die("line too long", NULL);
+		text[strcspn(text, "#")] = 0;
+		name = text + strspn(text, space);
+		if (!*name)
+			continue;
+		value = strchr(name, '=');
+		if (!value)
+			die("expected name = value", NULL);
+		*value++ = 0;
+		name[strcspn(name, space)] = 0;
+		value += strspn(value, space);
+		for (len = strlen(value); len && strchr(space, value[len - 1]); len--)
+			value[len - 1] = 0;
+		if (strcmp(name, "coin")) {
+			if (!global_option(name, value))
+				die("unknown setting", name);
+			continue;
+		}
+		word = strtok_r(value, space, &save);
+		if (!word)
+			die("missing coin", NULL);
+		c = add_coin(word);
+		while ((word = strtok_r(NULL, space, &save))) {
+			char *v = strchr(word, '=');
+			if (!v)
+				die("expected setting=value", word);
+			*v++ = 0;
+			if (!coin_option(c, word, v))
+				die("unknown coin setting", word);
+		}
+	}
+	fclose(f);
+	config_path = NULL;
 }
 
 static void parse_args(int argc, char **argv)
 {
-	int i, only_coins = 0;
+	static const struct { char key; const char *name; } valued[] = {
+		{ 'r', "range" }, { 'c', "currency" }, { 'i', "interval" },
+		{ 'a', "above" }, { 'b', "below" },
+	};
+	const size_t nvalued = sizeof valued / sizeof *valued;
+	static struct coin saved[MAX_COINS], early; /* early: before any coin */
+	int nsaved = ncoins, i, j, only_coins = 0, has_early = 0;
+
+	/* Coins on the command line replace the configured ones. */
+	memcpy(saved, coins, sizeof saved);
+	memset(coins, 0, sizeof coins);
+	ncoins = 0;
 
 	for (i = 1; i < argc; i++) {
-		const char *a = argv[i], *v;
+		const char *a = argv[i], *coin = NULL;
+		size_t k = nvalued;
 #define IS(s, l) ((s && !strcmp(a, s)) || !strcmp(a, l))
-#define VALUE() (i + 1 < argc ? argv[++i] : (die("missing value for", a), ""))
-		if (only_coins || a[0] != '-') {
-			add_coin(a);
+		if (!only_coins && a[0] == '-')
+			for (k = 0; k < nvalued; k++)
+				if ((a[1] == valued[k].key && !a[2]) ||
+				    (a[1] == '-' && !strcmp(a + 2, valued[k].name)))
+					break;
+		if (k < nvalued) {
+			if (++i == argc)
+				die("missing value for", a);
+			if (!global_option(valued[k].name, argv[i])) {
+				has_early |= !ncoins;
+				coin_option(ncoins ? &coins[ncoins - 1] : &early,
+				            valued[k].name, argv[i]);
+			}
+		} else if (only_coins || a[0] != '-') {
+			coin = a;
 		} else if (!strcmp(a, "--")) {
 			only_coins = 1;
 		} else if (IS("-h", "--help")) {
@@ -1532,75 +2245,86 @@ static void parse_args(int argc, char **argv)
 			exit(0);
 		} else if (IS("-1", "--once")) {
 			once = 1;
+		} else if (IS("-l", "--line")) {
+			once = line_mode = 1;
 		} else if (IS(NULL, "--ascii")) {
 			unicode = 0;
 		} else if (IS(NULL, "--unicode")) {
 			unicode = 1;
 		} else if (IS(NULL, "--no-color")) {
 			use_color = 0;
-		} else if (IS("-r", "--range")) {
-			int r;
-			v = VALUE();
-			for (r = 0; r < NRANGES && strcasecmp(v, ranges[r].name); r++)
-				;
-			if (r == NRANGES)
-				die("unknown range", v);
-			range_sel = r;
-		} else if (IS("-c", "--currency")) {
-			v = VALUE();
-			if (!is_word(v, "") || strlen(v) > 8)
-				die("invalid currency", v);
-			to_case(currency, sizeof currency, v, 1);
-		} else if (IS("-i", "--interval")) {
-			char *end;
-			long n;
-			v = VALUE();
-			n = strtol(v, &end, 10);
-			if (end == v || *end || n < 1 || n > 3600)
-				die("interval must be 1-3600 seconds", v);
-			interval_ms = (int)n * 1000;
-		} else if (a[1] != '-' && strlen(a) > 2) {
-			add_coin(a + 1); /* "-night" works as well */
+		} else if (a[1] && a[1] != '-' && a[2]) {
+			coin = a + 1; /* "-night" works as well */
 		} else {
 			die("unknown option", a);
 		}
 #undef IS
-#undef VALUE
+		if (coin && add_coin(coin) == coins)
+			inherit_options(coins, &early);
+	}
+	if (!ncoins) {
+		if (has_early)
+			die("coin options need a coin", NULL);
+		memcpy(coins, saved, sizeof saved);
+		ncoins = nsaved;
 	}
 	if (!ncoins) {
 		usage(stderr);
 		exit(2);
 	}
+	for (i = 0; i < ncoins; i++) {
+		struct coin *c = &coins[i];
+		for (j = 0; j < nsaved; j++)
+			if (!strcmp(saved[j].arg, c->arg))
+				inherit_options(c, &saved[j]);
+		if (c->above > 0 && c->below >= c->above)
+			die("the upper limit must be above the lower one", c->arg);
+	}
+	view = ncoins > 1 ? V_LIST : V_CHART;
 }
+
+/* -------------------------------------------------------------------- main */
 
 static int run_once(void)
 {
-	int status = 0;
-	for (cur = 0; cur < ncoins && !quit; cur++) {
-		struct coin *c = &coins[cur];
-		refresh(c);
+	const struct coin *c;
+	int status = 0, shown = 0;
+
+	if (line_mode)
+		view = V_LIST; /* prices of all coins */
+	while (!quit && work())
+		;
+	for (c = coins; c < coins + ncoins; c++) {
 		if (c->error[0]) {
 			fprintf(stderr, "dctick: %s\n", c->error);
 			status = 1;
 		}
-		if (c->updated) {
-			int n = ncoins;
-			ncoins = 1; /* no tab bar */
-			resized = 1;
-			render();
-			ncoins = n;
+		if (!c->updated)
+			continue;
+		if (line_mode) {
+			printf("%s%s %.*f", shown ? "  " : "", c->sym,
+			       price_decimals(c->price), c->price);
+			if (!__builtin_isnan(c->change))
+				printf(" %+.1f%%", c->change);
 		}
+		shown++;
 	}
+	if (line_mode && shown)
+		putchar('\n');
+	else if (shown)
+		render();
 	return quit ? 1 : status;
 }
 
 int main(int argc, char **argv)
 {
 	const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
+	int i;
 
 	unicode = locale_is_utf8();
 	if ((nc && *nc) || !isatty(STDOUT_FILENO) || (term && !strcmp(term, "dumb")))
 		use_color = 0;
+	read_config();
 	parse_args(argc, argv);
 	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
 		once = 1;
@@ -1618,7 +2342,6 @@ int main(int argc, char **argv)
 	atexit(tui_leave);
 	tui_enter();
 	while (!quit) {
-		struct coin *c = &coins[cur];
 		struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
 
 		if (suspend_req) {
@@ -1629,21 +2352,18 @@ int main(int argc, char **argv)
 		}
 		if (dirty || resized)
 			render();
-		refresh(c);
-		if (c->next == INT64_MAX && ncoins == 1) {
+		if (work())
+			continue;
+		for (i = 0; i < ncoins && coins[i].next == NEVER; i++)
+			;
+		if (i == ncoins) { /* nothing left to show */
 			tui_leave();
-			fprintf(stderr, "dctick: %s\n", c->error);
+			for (i = 0; i < ncoins; i++)
+				fprintf(stderr, "dctick: %s\n", coins[i].error);
 			return 1;
 		}
-		if (dirty || resized)
-			render();
-		/* A key pressed during the request may have changed the view. */
-		if (quit || suspend_req || c != &coins[cur] ||
-		    (!c->fails && history_due(c, range_sel)))
-			continue;
-		if (wait_fds(&p, 1, c->next - mono_ms()) > 0)
+		if (wait_fds(&p, 1, idle_time()) > 0)
 			read_keys();
 	}
-	net_close();
 	return 0;
 }
