@@ -1,7 +1,8 @@
 # dctick
 
 A lightweight live cryptocurrency tracker for the Linux terminal, written in
-plain C. It shows live prices, charts and price alerts, and works well over SSH.
+plain C. It shows live prices, line and candle charts,
+trading volume, your holdings and price alerts, and works well over SSH.
 
 ```
  NIGHT/USDT  0.03207  ▼ -7.39% 24h                                       Binance 20:19:07
@@ -43,6 +44,8 @@ dctick night                      # live chart of NIGHT
 dctick btc eth night              # watchlist, Enter opens a chart
 dctick night -r 7d                # start with the 7 day chart
 dctick night -c eur               # prices in euros
+dctick night --candles --volume   # candles with volume bars
+dctick night:5000 btc:0.05        # include the value of your holdings
 dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
 dctick -1 btc                     # print once and exit, handy in scripts
 dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
@@ -55,6 +58,8 @@ dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
 | `-i`, `--interval SEC` | refresh interval, 1-3600 seconds (default 5) |
 | `-a`, `--above PRICE` | alert when the coin rises to this price |
 | `-b`, `--below PRICE` | alert when the coin falls to this price |
+| `--candles` | draw candles instead of a line |
+| `--volume` | draw volume bars below the chart |
 | `-1`, `--once` | print once and exit; automatic when not on a terminal |
 | `-l`, `--line` | print all coins on one short line and exit |
 | `--ascii`, `--unicode` | force plain ASCII or Braille drawing |
@@ -65,8 +70,40 @@ dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
 | `↑` `↓`, `Tab` | change the coin |
 | `Enter`, `Esc` | open the chart, return to the watchlist |
 | `1`-`7`, `←` `→` | change the chart range |
+| `c` | switch between line and candles |
+| `v` | show or hide volume |
 | `r` | refresh now |
 | `q`, `Ctrl-C` | quit |
+
+### Candles and volume
+
+```
+╷┃┃ ┃┃  · ╽╽·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   0.04500
+┃┃╵  ╹┃┃ ╿╿╿┃ ╷┃┃╻
+ ╵    ╵╵    ╿ ╿╿ ╿ ┃╽╷
+                    ╿┃╻
+                      ┃ ╻╻ ┃┃ ╽  ╻ ╽╻
+                        │╹╿╹  ╹╿┃╿ ╵┃│╻ ╻╷╷       ╷
+·   ·   ·   ·   ·   ·   ·   ·   ·   ╹╹╿ ╹╹╿┃·╽╻ ┃ ┃╻╻╻ ╷·│  ·   ·   ·   0.04000
+            ██                                                          316.02K
+            ██▂▁                          ▁     ▁▁
+      ▁   ▇ ████▂     ▃▃ ▁▃   ▂    ▁ █    █     ██  ▂      ▅▅  ▂
+▆▇▅▅▂▂█▅▅▂█▅█████▆▆▄█▅██▆██▇▅▅█▆▄▅▅█████▃▄█▃▃█▆▃██▇▃█▅▅▆▄▇▃██▂▃█▃▃▃
+```
+
+When a range has more candles than the terminal has columns, neighbouring
+candles are merged. The number beside the volume bars is the largest bar, in the
+quote currency. CoinGecko offers no volume per candle, so coins from there have
+no volume bars, and their candles are built from price samples.
+
+### Holdings
+
+Write the amount after the coin, as in `night:5000`, to see its value and how
+much that value changed in 24 hours. The watchlist also shows the total. If some
+price is missing, the total is marked `partial`. With the default currency, USDT
+and USD prices are added together as if they were equal. Amounts given on the
+command line are visible to other users of the machine and stay in your shell
+history; the configuration file avoids both.
 
 ### Alerts
 
@@ -92,18 +129,20 @@ dctick reads `~/.config/dctick/config` (or `$XDG_CONFIG_HOME/dctick/config`) if
 it exists. With coins listed there, plain `dctick` is enough.
 
 ```
-# one line per coin, with optional alert limits
-coin = night above=0.035 below=0.030
-coin = btc
+# one line per coin, with optional holdings and alert limits
+coin = night hold=5000 above=0.035 below=0.030
+coin = btc hold=0.05
 coin = eth
 
 currency = eur
 range = 7d
 interval = 10
+candles = yes
+volume = yes
 ```
 
 Command line options override the file. Coins on the command line replace the
-listed ones, but keep the limits set for them in the file.
+listed ones, but keep the holdings and limits set for them in the file.
 
 ## Data sources
 
@@ -130,9 +169,9 @@ second interval:
 
 | | one coin | list of four, two sources |
 |---|---|---|
-| CPU per minute | about 4 ms | about 6 ms |
-| Wakeups per minute | about 22 | about 34 |
-| Terminal output per minute | about 4 KB | about 9 KB |
+| CPU per minute | about 4 ms (6 ms with candles and volume) | about 7 ms |
+| Wakeups per minute | about 22 | about 35 |
+| Terminal output per minute | 3-8 KB | about 9 KB |
 | Memory (private) | 10 MB (2.2 MB) | 10 MB (2.4 MB) |
 
 How it gets there:
