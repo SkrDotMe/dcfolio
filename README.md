@@ -50,6 +50,7 @@ dctick night:5000@0.042           # and your profit, bought at 0.042 on average
 dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
 dctick -1 btc                     # print once and exit, handy in scripts
 dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
+dctick --json night btc           # the same values and more for scripts
 ```
 
 | Option | Meaning |
@@ -63,6 +64,7 @@ dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
 | `--volume` | draw volume bars below the chart |
 | `-1`, `--once` | print once and exit; automatic when not on a terminal |
 | `-l`, `--line` | print all coins on one short line and exit |
+| `-j`, `--json` | print the values as JSON and exit |
 | `--ascii`, `--unicode` | force plain ASCII or Braille drawing |
 | `--no-color` | disable colors; the `NO_COLOR` variable works too |
 
@@ -155,7 +157,7 @@ runs in the background and its output is discarded. If it cannot be started or
 fails, dctick says so at the bottom of the screen. To test it, set a limit that
 is already passed: `dctick btc --above 1`.
 
-Commands run only in the live view, not with `--once` or `--line`.
+Commands run only in the live view, not with `--once`, `--line` or `--json`.
 
 ### Status bars
 
@@ -164,6 +166,33 @@ Commands run only in the live view, not with `--once` or `--line`.
 ```
 set -g status-interval 60
 set -g status-right "#(dctick --line night btc)"
+```
+
+### JSON
+
+`--json` prints an array with one object per coin:
+
+```
+[
+  {"symbol":"NIGHT","currency":"USDT","source":"Binance","price":0.03238,
+   "change_24h_percent":-6.74,"high_24h":0.03508,"low_24h":0.03187,
+   "volume_24h":1353552.502,"market_cap":null,"updated":1797453542,
+   "amount":5000,"value":161.9,"value_change_24h":-11.7,"average_price":0.042,
+   "profit":-48.1,"profit_percent":-22.9,"error":null}
+]
+```
+
+- Unknown values are `null`. `market_cap` is known only for coins from CoinGecko.
+- `updated` is a Unix timestamp, and `volume_24h` is in the quote currency.
+- The fields from `amount` to `profit_percent` exist only for coins with a holding.
+  Those from the configuration file count too, so check before sharing the output.
+- If a coin fails, its `error` tells why, and the exit status is 1.
+
+For example, with [jq](https://jqlang.org):
+
+```sh
+dctick --json night | jq '.[0].price'
+dctick --json btc eth | jq -r '.[] | "\(.symbol) \(.price)"'
 ```
 
 ## Configuration

@@ -32,7 +32,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.4.0"
+#define VERSION       "1.5.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -111,7 +111,7 @@ static int ncoins, cur, range_sel = R_24H;
 static enum { V_CHART, V_LIST } view;
 static int interval_ms = 5000;
 static char currency[12] = "USD";
-static int once, line_mode, use_color = 1, unicode;
+static int once, line_mode, json_mode, use_color = 1, unicode;
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
 static int bell;
@@ -184,6 +184,7 @@ static const struct {
 	const char *name, *host;
 	int min_interval; /* ms between price requests */
 } sources[NSOURCES] = {
+	[SRC_NONE]    = { "-", NULL, 1000 }, /* pair vanished, looking again */
 	[SRC_BINANCE] = { "Binance", "data-api.binance.vision", 1000 },
 	[SRC_KRAKEN]  = { "Kraken", "api.kraken.com", 2000 },
 	/* CoinGecko refreshes its free data once a minute. */
@@ -2610,6 +2611,7 @@ static void usage(FILE *f)
 	      "      --volume          draw volume bars\n"
 	      "  -1, --once            print once and exit\n"
 	      "  -l, --line            print one short line and exit, for status bars\n"
+	      "  -j, --json            print the values as JSON and exit\n"
 	      "      --ascii           draw with plain ASCII characters\n"
 	      "      --unicode         draw with Braille characters\n"
 	      "      --no-color        disable colors (also: NO_COLOR)\n"
@@ -2930,6 +2932,8 @@ static void parse_args(int argc, char **argv)
 			once = 1;
 		} else if (is_option(a, "-l", "--line")) {
 			once = line_mode = 1;
+		} else if (is_option(a, "-j", "--json")) {
+			once = line_mode = json_mode = 1;
 		} else if (!strcmp(a, "--candles")) {
 			candles = 1;
 		} else if (!strcmp(a, "--volume")) {
@@ -2974,6 +2978,78 @@ static void parse_args(int argc, char **argv)
 
 /* -------------------------------------------------------------------- main */
 
+static void json_text(const char *key, const char *value)
+{
+	printf("\"%s\":\"", key);
+	for (; *value; value++) {
+		if (*value == '"' || *value == '\\')
+			putchar('\\');
+		putchar(*value);
+	}
+	putchar('"');
+}
+
+/* Unknown values are written as null, so every key is always there. */
+static void json_number(const char *key, double value, int known)
+{
+	if (known && !__builtin_isnan(value))
+		printf(",\"%s\":%.10g", key, value);
+	else
+		printf(",\"%s\":null", key);
+}
+
+static double round2(double v)
+{
+	char tmp[400];
+	snprintf(tmp, sizeof tmp, "%.2f", v);
+	return strtod(tmp, NULL);
+}
+
+static void print_json(void)
+{
+	const struct coin *c;
+
+	puts("[");
+	for (c = coins; c < coins + ncoins; c++) {
+		const double value = c->hold * c->price, cost = c->hold * c->avg;
+		const int ok = c->updated > 0;
+
+		printf("  {");
+		json_text("symbol", c->sym);
+		putchar(',');
+		json_text("currency", quote_name(c));
+		putchar(',');
+		if (ok && c->src)
+			json_text("source", sources[c->src].name);
+		else
+			printf("\"source\":null");
+		json_number("price", c->price, ok);
+		json_number("change_24h_percent", round2(c->change), ok);
+		json_number("high_24h", c->high, ok && c->high > 0);
+		json_number("low_24h", c->low, ok && c->low > 0);
+		json_number("volume_24h", c->volume, ok);
+		json_number("market_cap", c->mcap, ok && c->mcap > 0);
+		json_number("updated", (double)c->updated, ok);
+		if (c->hold > 0) {
+			json_number("amount", c->hold, 1);
+			json_number("value", value, ok);
+			json_number("value_change_24h", holding_gain(c), ok);
+			json_number("average_price", c->avg, c->avg > 0);
+			json_number("profit", value - cost, ok && c->avg > 0);
+			json_number("profit_percent",
+			            c->avg > 0 ? round2((c->price / c->avg - 1) * 100) : 0,
+			            ok && c->avg > 0);
+		}
+		putchar(',');
+		if (c->error[0])
+			json_text("error", c->error);
+		else
+			printf("\"error\":null");
+		puts(c + 1 < coins + ncoins ? "}," : "}");
+	}
+	puts("]");
+}
+
 static int run_once(void)
 {
 	const struct coin *c;
@@ -2983,12 +3059,16 @@ static int run_once(void)
 		view = V_LIST; /* prices of all coins */
 	while (!quit && work())
 		;
+	if (quit)
+		return 1;
+	if (json_mode)
+		print_json();
 	for (c = coins; c < coins + ncoins; c++) {
 		if (c->error[0]) {
 			fprintf(stderr, "dctick: %s\n", c->error);
 			status = 1;
 		}
-		if (!c->updated)
+		if (!c->updated || json_mode)
 			continue;
 		if (line_mode) {
 			printf("%s%s %.*f", shown ? "  " : "", c->sym,
@@ -3002,7 +3082,7 @@ static int run_once(void)
 		putchar('\n');
 	else if (shown)
 		render();
-	return quit ? 1 : status;
+	return status;
 }
 
 int main(int argc, char **argv)
