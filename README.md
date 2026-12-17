@@ -4,28 +4,11 @@ A lightweight live cryptocurrency tracker for the Linux terminal, written in
 plain C. It shows live prices, line and candle charts,
 trading volume, your holdings and price alerts, and works well over SSH.
 
-```
- NIGHT/USDT  0.03207  ▼ -7.39% 24h                                       Binance 20:19:07
- High 0.03508  Low 0.03207  Vol 1.25M
+![Seven day line chart of NIGHT with a holding, its profit or loss and alert limits](screenshots/chart.png)
 
- 1h  24h  7d  30d  90d  1y  all   ▼ -24.36%  High 0.05862  Low 0.01511
-                                                                          ⡰⢇
-· ⣆ ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  ⣀⣀⡔⠁⠘⡄     0.05000
- ⡸⠘⡄ ⢠⢣                                                     ⡰⢱        ⢰⠁    ⢱
-⢠⠃ ⢱⢀⠇ ⢇                                                   ⡰⠁ ⡇       ⡎     ⠈⡆
-⠊   ⠋  ⠈⢆                                                  ⡇  ⠸⡀  ⢀⢄ ⢰⠁      ⠸⡀
-·   ·   ⠈⢢  ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · ⢰⠁·  ⢣·⢀⠎ ⠑⠎  ·   · ⢱   0.04000
-          ⠑⠢⣀⣀         ⡠⡄                                 ⡸     ⠑⠎             ⡇
-              ⢱  ⢀⡀  ⢀⡔⠁⢱        ⡠⡀                       ⡇                    ⢱
-               ⢣⡠⠊⠈⠒⠎⠁   ⢣⣀⠔⠊⠉⠢⡀⡔⠁⠘⢄                     ⢠⠃                    ⠘  0.03207
-·   ·   ·   ·   ⠁   ·   ·⠈⠁ ·  ⠈·   ⠣⡀  ·   ·   ·   ·   ·⢸  ·   ·   ·   ·   ·     0.03000
-                                     ⠑⡄                 ⡰⠉
-                                      ⢱           ⢀⠾⡀ ⢀⠞
-·   ·   ·   ·   ·   ·   ·   ·   ·   ·  ⢇·   ·  ⡤⡀ ⡎ ⠘⣤⠃ ·   ·   ·   ·   ·   ·     0.02000
-                                        ⠉⠉⠑⠤⢄⣠⠊ ⠈⠚
-       14 Apr           14 Jun           14 Aug           14 Oct
- 1-7 or ←/→ range  r refresh  q quit
-```
+![Watchlist of five coins with holdings, alert limits and 24 hour charts](screenshots/watchlist.png)
+
+The holdings and limits in the screenshots are made up.
 
 ## Build
 
@@ -80,19 +63,7 @@ dctick --json night btc           # the same values and more for scripts
 
 ### Candles and volume
 
-```
-╷┃┃ ┃┃  · ╽╽·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   0.04500
-┃┃╵  ╹┃┃ ╿╿╿┃ ╷┃┃╻
- ╵    ╵╵    ╿ ╿╿ ╿ ┃╽╷
-                    ╿┃╻
-                      ┃ ╻╻ ┃┃ ╽  ╻ ╽╻
-                        │╹╿╹  ╹╿┃╿ ╵┃│╻ ╻╷╷       ╷
-·   ·   ·   ·   ·   ·   ·   ·   ·   ╹╹╿ ╹╹╿┃·╽╻ ┃ ┃╻╻╻ ╷·│  ·   ·   ·   0.04000
-            ██                                                          316.02K
-            ██▂▁                          ▁     ▁▁
-      ▁   ▇ ████▂     ▃▃ ▁▃   ▂    ▁ █    █     ██  ▂      ▅▅  ▂
-▆▇▅▅▂▂█▅▅▂█▅█████▆▆▄█▅██▆██▇▅▅█▆▄▅▅█████▃▄█▃▃█▆▃██▇▃█▅▅▆▄▇▃██▂▃█▃▃▃
-```
+![Thirty day candle chart of BTC with volume bars](screenshots/candles.png)
 
 When a range has more candles than the terminal has columns, neighbouring
 candles are merged. The number beside the volume bars is the largest bar, in the
