@@ -1,0 +1,14 @@
+# systemd user service that watches the alerts in ~/.config/dctick/config.
+# See "Alerts in the background" in README.md.
+[Unit]
+Description=dctick price alerts
+
+[Service]
+ExecStart=/usr/local/bin/dctick --watch
+Restart=on-failure
+RestartSec=30
+# 2 = mistake in the configuration, trying again does not help
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
