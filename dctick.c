@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -32,7 +33,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.5.0"
+#define VERSION       "1.6.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -95,6 +96,7 @@ struct coin {
 	double hold;          /* amount owned, 0 = none */
 	double avg;           /* average purchase price, 0 = not given */
 	int alert;            /* 1 = fired above, -1 = fired below */
+	int own_limits;       /* limits given on the command line */
 	int got;              /* set when a reply contained this coin */
 	int64_t updated;      /* unix seconds */
 	int64_t next;         /* monotonic ms of the next price request */
@@ -108,10 +110,11 @@ enum result { OK, E_FAIL, E_NOTFOUND };
 
 static struct coin coins[MAX_COINS];
 static int ncoins, cur, range_sel = R_24H;
-static enum { V_CHART, V_LIST } view;
+static enum { V_CHART, V_LIST, V_NONE } view;
 static int interval_ms = 5000;
 static char currency[12] = "USD";
 static int once, line_mode, json_mode, use_color = 1, unicode;
+static int watch; /* only alerts, no display */
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
 static int bell;
@@ -260,10 +263,10 @@ static int net_wait(int fd, short events, int64_t deadline)
 			net.error = "connection timed out";
 			return 0;
 		}
-		r = wait_fds(p, once ? 1 : 2, left);
+		r = wait_fds(p, once || watch ? 1 : 2, left);
 		if (r > 0 && p[1].revents)
 			read_keys();
-		if (!once && (dirty || resized))
+		if (!once && !watch && (dirty || resized))
 			render();
 		if (r > 0 && p[0].revents)
 			return 1;
@@ -1139,6 +1142,65 @@ static void reap_commands(void)
 	}
 }
 
+/*
+ * While "dctick --watch" runs, it holds a shared lock on a file. The live view
+ * then leaves the commands to it, or every message would be sent twice.
+ */
+static int open_lock(void)
+{
+	const char *dir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	if (!dir || *dir != '/' ||
+	    snprintf(path, sizeof path, "%s/dctick-watch.lock", dir) >=
+	    (int)sizeof path)
+		return -1;
+	return open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+}
+
+static int watcher_running(void)
+{
+	int fd = open_lock(), busy;
+	if (fd < 0)
+		return 0;
+	busy = flock(fd, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK;
+	close(fd);
+	return busy;
+}
+
+static void log_line(FILE *f, const char *text)
+{
+	const time_t now = time(NULL);
+	char stamp[24];
+	struct tm tm;
+
+	localtime_r(&now, &tm);
+	strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
+	fprintf(f, "%s %s\n", stamp, text);
+}
+
+/* what: the reason in words, such as "above 0.035" */
+static void fire_alert(const struct coin *c, const struct command *cmd,
+                       const char *what, double limit)
+{
+	char stamp[12], text[160];
+
+	if (watch) {
+		snprintf(text, sizeof text, "%s %s, now %.*f %s", c->sym, what,
+		         price_decimals(c->price), c->price, quote_name(c));
+		log_line(stdout, text);
+	}
+	bell = 1;
+	snprintf(alert_text, sizeof alert_text, "ALERT %s %s at %s", c->sym, what,
+	         clock_text(c->updated, stamp, sizeof stamp));
+	if (once) /* status bars would repeat it on every run */
+		return;
+	if (!watch && !c->own_limits && cmd->argv[0] && watcher_running())
+		snprintf(command_error, sizeof command_error,
+		         "command left to dctick --watch");
+	else
+		run_command(cmd, c, limit);
+}
+
 static int beyond_limit(const struct coin *c)
 {
 	if (!c->updated)
@@ -1154,13 +1216,10 @@ static void check_alert(struct coin *c)
 
 	if (hit && hit != c->alert) {
 		const double limit = hit > 0 ? c->above : c->below;
-		char stamp[12];
-		bell = 1;
-		snprintf(alert_text, sizeof alert_text, "ALERT %s %s %.10g at %s",
-		         c->sym, hit > 0 ? "above" : "below", limit,
-		         clock_text(c->updated, stamp, sizeof stamp));
-		if (!once) /* status bars would repeat it on every run */
-			run_command(hit > 0 ? &on_above : &on_below, c, limit);
+		char what[32];
+		snprintf(what, sizeof what, "%s %.10g", hit > 0 ? "above" : "below",
+		         limit);
+		fire_alert(c, hit > 0 ? &on_above : &on_below, what, limit);
 	}
 	/* Re-arm only after a clear retreat, so hovering does not ring twice. */
 	if (hit)
@@ -1208,10 +1267,15 @@ static void settle(struct coin *c, enum result r)
 	}
 }
 
+static int has_alert(const struct coin *c)
+{
+	return c->above > 0 || c->below > 0;
+}
+
 /* Coins that are on screen or have an alert are kept up to date. */
 static int wanted(const struct coin *c)
 {
-	return view == V_LIST || c == &coins[cur] || c->above > 0 || c->below > 0;
+	return view == V_LIST || c == &coins[cur] || has_alert(c);
 }
 
 static int price_due(const struct coin *c)
@@ -2096,7 +2160,7 @@ static void draw_header(const struct coin *c)
 			               c->hold * c->avg));
 		}
 	}
-	if (c->above > 0 || c->below > 0) {
+	if (has_alert(c)) {
 		char tmp[120];
 		fmt_alerts(tmp, sizeof tmp, c, " above ", " below ", " (custom)");
 		/* Share the row with the holding when there is room. */
@@ -2110,7 +2174,7 @@ static void draw_header(const struct coin *c)
 		put(DIM, " Alert");
 		put(NULL, tmp);
 	}
-	if (c->hold > 0 || c->above > 0 || c->below > 0)
+	if (c->hold > 0 || has_alert(c))
 		end_row();
 	if (rows >= 16) {
 		begin_row();
@@ -2556,13 +2620,15 @@ static void on_signal(int sig)
 static void setup_signals(void)
 {
 	static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGWINCH };
-	struct sigaction sa = { .sa_handler = on_signal };
+	struct sigaction sa = { .sa_handler = on_signal }, old;
 	sigset_t block;
 	size_t i;
 
 	sigemptyset(&block);
 	for (i = 0; i < sizeof sigs / sizeof *sigs; i++) {
-		sigaction(sigs[i], &sa, NULL);
+		sigaction(sigs[i], &sa, &old);
+		if (watch && old.sa_handler == SIG_IGN) /* started with nohup */
+			sigaction(sigs[i], &old, NULL);
 		sigaddset(&block, sigs[i]);
 	}
 	/* Delivered only inside ppoll(), so no wakeup can be lost. */
@@ -2609,6 +2675,7 @@ static void usage(FILE *f)
 	      "  -i, --interval SEC    refresh interval, 1-3600 (default 5)\n"
 	      "      --candles         draw candles instead of a line\n"
 	      "      --volume          draw volume bars\n"
+	      "  -w, --watch           only watch the alerts, for running in the background\n"
 	      "  -1, --once            print once and exit\n"
 	      "  -l, --line            print one short line and exit, for status bars\n"
 	      "  -j, --json            print the values as JSON and exit\n"
@@ -2915,8 +2982,9 @@ static void parse_args(int argc, char **argv)
 				die("missing value for", a);
 			if (!global_option(valued[k].name, argv[i])) {
 				has_early |= !ncoins;
-				coin_option(ncoins ? &coins[ncoins - 1] : &early,
-				            valued[k].name, argv[i]);
+				struct coin *c = ncoins ? &coins[ncoins - 1] : &early;
+				coin_option(c, valued[k].name, argv[i]);
+				c->own_limits = 1;
 			}
 		} else if (only_coins || a[0] != '-') {
 			coin = a;
@@ -2928,6 +2996,8 @@ static void parse_args(int argc, char **argv)
 		} else if (is_option(a, "-V", "--version")) {
 			puts("dctick " VERSION);
 			exit(0);
+		} else if (is_option(a, "-w", "--watch")) {
+			watch = 1;
 		} else if (is_option(a, "-1", "--once")) {
 			once = 1;
 		} else if (is_option(a, "-l", "--line")) {
@@ -2949,8 +3019,10 @@ static void parse_args(int argc, char **argv)
 		} else {
 			die("unknown option", a);
 		}
-		if (coin && add_coin(coin) == coins)
+		if (coin && add_coin(coin) == coins) {
 			inherit_options(coins, &early, 1);
+			coins[0].own_limits = early.own_limits;
+		}
 	}
 	if (!ncoins) {
 		if (has_early)
@@ -2974,6 +3046,17 @@ static void parse_args(int argc, char **argv)
 			die("avg needs hold", c->arg);
 	}
 	view = ncoins > 1 ? V_LIST : V_CHART;
+	if (!watch)
+		return;
+	if (once)
+		die("--watch does not go with --once, --line or --json", NULL);
+	for (i = j = 0; i < ncoins; i++)
+		if (has_alert(&coins[i]))
+			coins[j++] = coins[i];
+	if (!j)
+		die("nothing to watch, no coin has an alert", NULL);
+	ncoins = j;
+	view = V_NONE;
 }
 
 /* -------------------------------------------------------------------- main */
@@ -3085,6 +3168,65 @@ static int run_once(void)
 	return status;
 }
 
+/* Log new problems. One failed request is nothing unusual: it is repeated. */
+static void log_problems(void)
+{
+	static char logged[MAX_COINS][sizeof coins->error];
+	static int trouble;
+	int i, j, failing = 0;
+
+	if (command_error[0])
+		log_line(stderr, command_error);
+	command_error[0] = 0;
+	for (i = 0; i < ncoins; i++) {
+		const struct coin *c = &coins[i];
+		if (!c->error[0]) {
+			logged[i][0] = 0;
+			continue;
+		}
+		failing = 1;
+		if ((c->fails < 2 && c->hist_fails < 2 && c->next != NEVER) ||
+		    !strcmp(logged[i], c->error))
+			continue;
+		for (j = 0; j < ncoins && strcmp(logged[j], c->error); j++)
+			;
+		if (j == ncoins) /* not yet reported for another coin either */
+			log_line(stderr, c->error);
+		strcpy(logged[i], c->error);
+		trouble = 1;
+	}
+	if (trouble && !failing) {
+		log_line(stderr, "prices are available again");
+		trouble = 0;
+	}
+}
+
+static int run_watch(void)
+{
+	int i, lock = open_lock();
+	char text[32];
+
+	if (lock >= 0)
+		flock(lock, LOCK_SH); /* held until the process ends */
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	snprintf(text, sizeof text, "watching %d coin%s", ncoins,
+	         ncoins > 1 ? "s" : "");
+	log_line(stdout, text);
+	while (!quit) {
+		const int busy = work();
+		reap_commands();
+		log_problems();
+		if (busy)
+			continue;
+		for (i = 0; i < ncoins && coins[i].next == NEVER; i++)
+			;
+		if (i == ncoins) /* no coin was found */
+			return 1;
+		wait_fds(NULL, 0, idle_time());
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
@@ -3095,7 +3237,7 @@ int main(int argc, char **argv)
 		use_color = 0;
 	read_config();
 	parse_args(argc, argv);
-	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
+	if (!watch && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)))
 		once = 1;
 
 	setenv("RES_OPTIONS", "timeout:2 attempts:2", 0); /* bound DNS stalls */
@@ -3105,6 +3247,8 @@ int main(int argc, char **argv)
 		fputs("dctick: cannot initialize TLS\n", stderr);
 		return 1;
 	}
+	if (watch)
+		return run_watch();
 	if (once)
 		return run_once();
 

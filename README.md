@@ -31,6 +31,7 @@ dctick night --candles --volume   # candles with volume bars
 dctick night:5000 btc:0.05        # include the value of your holdings
 dctick night:5000@0.042           # and your profit, bought at 0.042 on average
 dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
+dctick --watch                    # only watch the alerts, no display
 dctick -1 btc                     # print once and exit, handy in scripts
 dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
 dctick --json night btc           # the same values and more for scripts
@@ -45,6 +46,7 @@ dctick --json night btc           # the same values and more for scripts
 | `-b`, `--below PRICE` | alert when the coin falls to this price |
 | `--candles` | draw candles instead of a line |
 | `--volume` | draw volume bars below the chart |
+| `-w`, `--watch` | only watch the alerts, for running in the background |
 | `-1`, `--once` | print once and exit; automatic when not on a terminal |
 | `-l`, `--line` | print all coins on one short line and exit |
 | `-j`, `--json` | print the values as JSON and exit |
@@ -98,7 +100,8 @@ own limits: `dctick btc -b 40000 night -a 0.035`. When a limit is reached, the
 terminal bell rings once, the price is highlighted, and a message stays at the
 bottom until you press a key. The alert is armed again once the price has moved
 0.5 % back. Only the price at each refresh is checked, so a spike between two
-refreshes can go unnoticed. Alerts work only while dctick is running.
+refreshes can go unnoticed. Alerts work only while dctick is running; see
+[Alerts in the background](#alerts-in-the-background) for a way to keep it so.
 
 The limits are shown above the chart and in the watchlist. Those that also run a
 command of yours (see below) are marked `(custom)`, or `*` in the watchlist.
@@ -128,7 +131,31 @@ runs in the background and its output is discarded. If it cannot be started or
 fails, dctick says so at the bottom of the screen. To test it, set a limit that
 is already passed: `dctick btc --above 1`.
 
-Commands run only in the live view, not with `--once`, `--line` or `--json`.
+Commands run in the live view and with `--watch`, not with `--once`, `--line` or
+`--json`.
+
+#### Alerts in the background
+
+`dctick --watch` shows nothing but watches the coins that have an alert, writes a
+line to its output when one fires, and runs your command. It needs no terminal and
+keeps trying when the network is down. [dctick.service](dctick.service) runs it
+as a systemd user service:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp dctick.service ~/.config/systemd/user/
+systemctl --user enable --now dctick
+loginctl enable-linger            # keep it running while you are logged out
+journalctl --user -u dctick       # what has happened
+```
+
+The service reads the configuration file when it starts, so restart it after a
+change: `systemctl --user restart dctick`. It may not have the same `PATH` as your
+shell; if your command is not found, give its full path.
+
+If you open dctick while the service runs, alerts from the configuration file
+still show on the screen, but only the service runs the command, so you get one
+message and not two. Alerts given on the command line run it as usual.
 
 ### Status bars
 
@@ -227,6 +254,8 @@ second interval:
 | Wakeups per minute | about 22 | about 35 |
 | Terminal output per minute | 3-8 KB | about 9 KB |
 | Memory (private) | 10 MB (2.2 MB) | 10 MB (2.4 MB) |
+
+With `--watch` and two coins it takes about 3 ms of CPU and 24 wakeups per minute.
 
 How it gets there:
 
