@@ -110,7 +110,11 @@ is at least 5 % above the lowest or below the highest price of the last hour. Th
 time can be from `5m` to `24h`. It counts from the start of dctick, and after an
 alert it starts over, so the next one takes a further 5 %.
 
-The limits are shown above the chart and in the watchlist. Those that also run a
+The limits are shown above the chart and in the watchlist. The chart also has a
+line at each limit, and at your average price, unless it is far from the prices
+shown: `≥` marks the upper limit, `≤` the lower one and `@` the average.
+
+Limits that also run a
 command of yours (see below) are marked `(custom)`, or `*` in the watchlist.
 
 #### Running your own command

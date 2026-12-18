@@ -1488,6 +1488,7 @@ static int64_t idle_time(void)
 #define GREEN  "32"
 #define YELLOW "33"
 #define CYAN   "1;36"
+#define AVERAGE "36"
 #define INVERT "7"
 #define ALERT  "1;7;33"
 
@@ -1812,21 +1813,28 @@ static void raster_line(double lo, double hi, int w, int h)
 	}
 }
 
-static void put_empty(int x, int grid)
+/* What a row of the chart shows where the price does not cover it. */
+enum fill { F_NONE, F_GRID, F_ABOVE, F_BELOW, F_AVERAGE };
+
+static void put_empty(int x, enum fill fill)
 {
-	if (grid && x % 4 == 0)
+	if (fill == F_ABOVE || fill == F_BELOW)
+		put(YELLOW, unicode ? "─" : "-");
+	else if (fill == F_AVERAGE)
+		put(AVERAGE, unicode ? "╌" : "-");
+	else if (fill == F_GRID && x % 4 == 0)
 		put(DIM, unicode ? "·" : ".");
 	else
 		put(NULL, " ");
 }
 
-static void put_line_row(int y, int w, const char *color, int grid)
+static void put_line_row(int y, int w, const char *color, enum fill fill)
 {
 	int x;
 	for (x = 0; x < w; x++) {
 		unsigned b = cells[y * w + x];
 		if (!b) {
-			put_empty(x, grid);
+			put_empty(x, fill);
 		} else if (unicode) {
 			char u[4] = { (char)0xE2, (char)(0xA0 | b >> 6),
 			              (char)(0x80 | (b & 0x3F)), 0 };
@@ -1906,7 +1914,8 @@ static int bar_at(int x, int w, int64_t t0, int64_t t1)
 }
 
 /* Two half cells per row; each is empty, wick or body. */
-static void put_candle_row(int y, int w, int h, double lo, double hi, int grid)
+static void put_candle_row(int y, int w, int h, double lo, double hi,
+                           enum fill fill)
 {
 	static const char *const glyph[2][3][3] = {
 		{ { " ", ",", "#" }, { "'", "|", "#" }, { "#", "#", "#" } },
@@ -1925,7 +1934,7 @@ static void put_candle_row(int y, int w, int h, double lo, double hi, int grid)
 			;
 		/* A wide bar draws its candle in the middle column. */
 		if (k < 0 || !bars[k].t || x != (first + end) / 2) {
-			put_empty(x, grid);
+			put_empty(x, fill);
 			continue;
 		}
 		p = &bars[k];
@@ -1944,7 +1953,7 @@ static void put_candle_row(int y, int w, int h, double lo, double hi, int grid)
 			put(p->c >= (double)p->o ? GREEN : RED,
 			    glyph[unicode][part[0]][part[1]]);
 		else
-			put_empty(x, grid);
+			put_empty(x, fill);
 	}
 }
 
@@ -1979,8 +1988,12 @@ static int has_volume(const struct coin *c)
 /* Draws h rows and the time axis below them. */
 static void draw_chart(const struct coin *c, const struct series *s, int h)
 {
+	static const char *const marks[2][5] = { { "", "", ">", "<", "@" },
+	                                         { "", "", "≥", "≤", "@" } };
+	const double level[] = { 0, 0, c->above, c->below, c->avg };
 	static double label[MAX_ROWS];
-	double lo, hi, step, tick, max_volume = 0;
+	static unsigned char fill[MAX_ROWS];
+	double low, high, lo, hi, step, tick, max_volume = 0;
 	int64_t t0, t1;
 	int i, y, w, dec, width, price_row, vh = 0;
 	char tmp[80];
@@ -1995,6 +2008,17 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	if (hi - lo < hi * 1e-6) {
 		lo -= hi * 0.005;
 		hi += hi * 0.005;
+	}
+	/* Make room for limits that are not too far away to squeeze the chart. */
+	low = lo - (hi - lo) / 2;
+	high = hi + (hi - lo) / 2;
+	for (i = F_ABOVE; i <= F_AVERAGE; i++) {
+		if (level[i] <= 0 || level[i] < low || level[i] > high)
+			continue;
+		if (level[i] < lo)
+			lo = level[i];
+		if (level[i] > hi)
+			hi = level[i];
 	}
 	step = nice_step((hi - lo) / (h / 3 > 2 ? h / 3 : 2));
 	/* Leave a little slack so that a new high or low rarely rescales. */
@@ -2021,22 +2045,34 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 		raster_line(lo, hi, w, h);
 	}
 	memset(label, 0, sizeof label);
+	memset(fill, 0, sizeof fill);
 	for (tick = (double)(int64_t)(lo / step) * step; tick <= hi; tick += step)
-		if (tick >= lo)
+		if (tick >= lo) {
 			label[ypos(tick, lo, hi, h)] = tick;
+			fill[ypos(tick, lo, hi, h)] = F_GRID;
+		}
+	for (i = F_AVERAGE; i >= F_ABOVE; i--) /* limits hide the average */
+		if (level[i] > 0 && level[i] >= lo && level[i] <= hi) {
+			label[ypos(level[i], lo, hi, h)] = level[i];
+			fill[ypos(level[i], lo, hi, h)] = (unsigned char)i;
+		}
 	price_row = ypos(c->price, lo, hi, h);
 
 	for (y = 0; y < h; y++) {
 		begin_row();
 		if (candles)
-			put_candle_row(y, w, h, lo, hi, label[y] > 0);
+			put_candle_row(y, w, h, lo, hi, fill[y]);
 		else
 			put_line_row(y, w, c->price >= line[0].c ? GREEN : RED,
-			             label[y] > 0);
+			             fill[y]);
 		if (y == price_row) {
 			put(NULL, " ");
 			putf(beyond_limit(c) ? ALERT : INVERT, " %*s ", width,
 			     fmt_price(tmp, sizeof tmp, c->price, dec));
+		} else if (fill[y] >= F_ABOVE) {
+			putf(fill[y] == F_AVERAGE ? AVERAGE : YELLOW, " %s%*s",
+			     marks[unicode][fill[y]], width,
+			     fmt_price(tmp, sizeof tmp, label[y], dec));
 		} else if (label[y] > 0) {
 			putf(DIM, "  %*s", width,
 			     fmt_price(tmp, sizeof tmp, label[y], dec));
@@ -2441,7 +2477,8 @@ static void draw_list(int last)
 			}
 			if (plot && y < spark) {
 				pad_to(cols - left + 2);
-				put_line_row(y, w, c->price >= line[0].c ? GREEN : RED, 0);
+				put_line_row(y, w, c->price >= line[0].c ? GREEN : RED,
+				             F_NONE);
 			}
 			end_row();
 		}
