@@ -37,6 +37,10 @@ range = 24h
 # Seconds between price updates, 1-3600
 interval = 5
 
+# Colors: default, light, colorblind, dracula, nord, gruvbox, solarized, green
+# or mono. Press t in dctick to try them out.
+theme = default
+
 # Draw candles instead of a line: yes or no
 candles = no
 

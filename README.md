@@ -46,6 +46,7 @@ dctick --json night btc           # the same values and more for scripts
 | `-a`, `--above PRICE` | alert when the coin rises to this price |
 | `-b`, `--below PRICE` | alert when the coin falls to this price |
 | `-m`, `--move PCT/TIME` | alert when the coin moves this much within this time |
+| `-t`, `--theme NAME` | color theme, see [Themes](#themes) |
 | `--candles` | draw candles instead of a line |
 | `--volume` | draw volume bars below the chart |
 | `-w`, `--watch` | only watch the alerts, for running in the background |
@@ -62,6 +63,7 @@ dctick --json night btc           # the same values and more for scripts
 | `1`-`7`, `←` `→` | change the chart range |
 | `c` | switch between line and candles |
 | `v` | show or hide volume |
+| `t` | next color theme |
 | `r` | refresh now |
 | `q`, `Ctrl-C` | quit |
 
@@ -73,6 +75,24 @@ When a range has more candles than the terminal has columns, neighbouring
 candles are merged. The number beside the volume bars is the largest bar, in the
 quote currency. CoinGecko offers no volume per candle, so coins from there have
 no volume bars, and their candles are built from price samples.
+
+### Themes
+
+![The same chart in all nine themes](screenshots/themes.png)
+
+| Theme | |
+|---|---|
+| `default` | the 16 standard colors, so it follows the colors of your terminal |
+| `light` | darker colors for a white background |
+| `colorblind` | blue for up and orange for down instead of green and red |
+| `dracula`, `nord`, `gruvbox`, `solarized` | close to the well-known palettes |
+| `green` | an old green monitor |
+| `mono` | no colors, only bold, dim and inverse text |
+
+Press `t` to try them out, then choose one with `--theme nord`, or `theme = nord`
+in the configuration file. Themes do not change the background, so they look best
+on a terminal with a matching one. All but `default` and `mono` need a terminal
+with 256 colors.
 
 ### Holdings
 
@@ -114,8 +134,8 @@ The limits are shown above the chart and in the watchlist. The chart also has a
 line at each limit, and at your average price, unless it is far from the prices
 shown: `≥` marks the upper limit, `≤` the lower one and `@` the average.
 
-Limits that also run a
-command of yours (see below) are marked `(custom)`, or `*` in the watchlist.
+Limits that also run a command of yours (see below) are marked `(custom)`, or `*`
+in the watchlist.
 
 #### Running your own command
 
@@ -230,6 +250,7 @@ coin = eth move=5%/1h
 currency = eur
 range = 7d
 interval = 10
+theme = nord
 candles = yes
 volume = yes
 ```
@@ -281,7 +302,8 @@ How it gets there:
 
 ## Terminal notes
 
-Colors are the standard 16 ANSI colors, so they follow your terminal theme.
+By default the colors are the standard 16 ANSI colors, so they follow the colors of
+your terminal.
 Braille characters are used when the locale is UTF-8, and plain ASCII otherwise.
 If your SSH session has no UTF-8 locale but your terminal supports it, use
 `--unicode`.

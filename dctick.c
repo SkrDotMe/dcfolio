@@ -33,7 +33,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.6.0"
+#define VERSION       "1.7.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -120,7 +120,7 @@ static int once, line_mode, json_mode, use_color = 1, unicode;
 static int watch; /* only alerts, no display */
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
-static int bell;
+static int bell, theme_changed;
 
 static volatile sig_atomic_t quit, resized = 1;
 static int dirty = 1, suspend_req;
@@ -1482,15 +1482,44 @@ static int64_t idle_time(void)
 
 /* ----------------------------------------------------------------- drawing */
 
-#define BOLD   "1"
-#define DIM    "90"
-#define RED    "31"
-#define GREEN  "32"
-#define YELLOW "33"
-#define CYAN   "1;36"
-#define AVERAGE "36"
-#define INVERT "7"
-#define ALERT  "1;7;33"
+/*
+ * SGR codes by role; NULL is plain text. Apart from the first one, themes use
+ * the 256 color palette, which passes through SSH and tmux everywhere. The
+ * background is always the terminal's own.
+ */
+static const struct theme {
+	const char *name;
+	const char *up, *down, *title, *dim, *warn, *average, *selected, *alert;
+} themes[] = {
+	{ "default", "32", "31", "1;36", "90", "33", "36", "7", "1;7;33" },
+	{ "light", "38;5;28", "38;5;160", "1;38;5;25", "38;5;242", "38;5;130",
+	  "38;5;30", "7", "1;38;5;231;48;5;130" },
+	{ "colorblind", "38;5;39", "38;5;208", "1;38;5;255", "38;5;245",
+	  "38;5;227", "38;5;175", "7", "1;38;5;16;48;5;227" },
+	{ "dracula", "38;5;84", "38;5;203", "1;38;5;141", "38;5;103",
+	  "38;5;228", "38;5;117", "38;5;16;48;5;141", "1;38;5;16;48;5;228" },
+	{ "nord", "38;5;108", "38;5;174", "1;38;5;110", "38;5;103",
+	  "38;5;222", "38;5;116", "38;5;16;48;5;110", "1;38;5;16;48;5;222" },
+	{ "gruvbox", "38;5;142", "38;5;167", "1;38;5;208", "38;5;245",
+	  "38;5;214", "38;5;109", "38;5;235;48;5;223", "1;38;5;235;48;5;214" },
+	{ "solarized", "38;5;64", "38;5;167", "1;38;5;33", "38;5;244",
+	  "38;5;136", "38;5;31", "7", "1;38;5;230;48;5;136" },
+	{ "green", "38;5;46", "38;5;34", "1;38;5;46", "38;5;28", "38;5;154",
+	  "38;5;40", "38;5;16;48;5;40", "1;38;5;16;48;5;154" },
+	{ "mono", "1", NULL, "1", "2", "1", NULL, "7", "1;7" },
+};
+enum { NTHEMES = sizeof themes / sizeof *themes };
+static const struct theme *theme = themes;
+
+#define BOLD     "1"
+#define UP       (theme->up)
+#define DOWN     (theme->down)
+#define TITLE    (theme->title)
+#define DIM      (theme->dim)
+#define WARN     (theme->warn)
+#define AVERAGE  (theme->average)
+#define SELECTED (theme->selected)
+#define ALERT    (theme->alert)
 
 static char frame[512 << 10]; /* pages are only touched when needed */
 static size_t flen;
@@ -1660,7 +1689,7 @@ static void put_change(double pct)
 	if (__builtin_isnan(pct))
 		put(DIM, "--");
 	else
-		putf(up ? GREEN : RED, "%s %+.2f%%",
+		putf(up ? UP : DOWN, "%s %+.2f%%",
 		     unicode ? (up ? "▲" : "▼") : (up ? "^" : "v"), pct);
 }
 
@@ -1819,7 +1848,7 @@ enum fill { F_NONE, F_GRID, F_ABOVE, F_BELOW, F_AVERAGE };
 static void put_empty(int x, enum fill fill)
 {
 	if (fill == F_ABOVE || fill == F_BELOW)
-		put(YELLOW, unicode ? "─" : "-");
+		put(WARN, unicode ? "─" : "-");
 	else if (fill == F_AVERAGE)
 		put(AVERAGE, unicode ? "╌" : "-");
 	else if (fill == F_GRID && x % 4 == 0)
@@ -1950,7 +1979,7 @@ static void put_candle_row(int y, int w, int h, double lo, double hi,
 				part[i] = 1;
 		}
 		if (part[0] || part[1])
-			put(p->c >= (double)p->o ? GREEN : RED,
+			put(p->c >= (double)p->o ? UP : DOWN,
 			    glyph[unicode][part[0]][part[1]]);
 		else
 			put_empty(x, fill);
@@ -2063,14 +2092,14 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 		if (candles)
 			put_candle_row(y, w, h, lo, hi, fill[y]);
 		else
-			put_line_row(y, w, c->price >= line[0].c ? GREEN : RED,
+			put_line_row(y, w, c->price >= line[0].c ? UP : DOWN,
 			             fill[y]);
 		if (y == price_row) {
 			put(NULL, " ");
-			putf(beyond_limit(c) ? ALERT : INVERT, " %*s ", width,
+			putf(beyond_limit(c) ? ALERT : SELECTED, " %*s ", width,
 			     fmt_price(tmp, sizeof tmp, c->price, dec));
 		} else if (fill[y] >= F_ABOVE) {
-			putf(fill[y] == F_AVERAGE ? AVERAGE : YELLOW, " %s%*s",
+			putf(fill[y] == F_AVERAGE ? AVERAGE : WARN, " %s%*s",
 			     marks[unicode][fill[y]], width,
 			     fmt_price(tmp, sizeof tmp, label[y], dec));
 		} else if (label[y] > 0) {
@@ -2153,7 +2182,7 @@ static const char *fmt_profit(char *out, size_t size, double value, double cost)
 
 static const char *gain_color(double v)
 {
-	return __builtin_isnan(v) ? DIM : v < 0 ? RED : GREEN;
+	return __builtin_isnan(v) ? DIM : v < 0 ? DOWN : UP;
 }
 
 static int text_width(const char *s)
@@ -2200,18 +2229,18 @@ static void draw_header(const struct coin *c)
 	if (ncoins > 1) {
 		begin_row();
 		for (i = 0; i < ncoins; i++)
-			putf(i == cur ? INVERT : beyond_limit(&coins[i]) ? YELLOW : DIM,
+			putf(i == cur ? SELECTED : beyond_limit(&coins[i]) ? WARN : DIM,
 			     " %s ", coins[i].sym);
 		end_row();
 	}
 
 	begin_row();
 	if (!c->updated) {
-		putf(CYAN, " %s", c->sym);
+		putf(TITLE, " %s", c->sym);
 		end_row();
 		return;
 	}
-	putf(CYAN, " %s/%s", c->sym, quote_name(c));
+	putf(TITLE, " %s/%s", c->sym, quote_name(c));
 	put(NULL, "  ");
 	put_price(beyond_limit(c) ? ALERT : BOLD, c->price);
 	put(NULL, "  ");
@@ -2292,7 +2321,7 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 
 	begin_row();
 	for (i = 0; i < NRANGES; i++)
-		putf(i == range_sel ? INVERT : DIM, " %s ", ranges[i].name);
+		putf(i == range_sel ? SELECTED : DIM, " %s ", ranges[i].name);
 	if (c->updated && show_volume && !has_volume(c))
 		put(DIM, "  no volume data");
 	/* The 24h figures are already in the header. */
@@ -2440,7 +2469,7 @@ static void draw_list(int last)
 			if (y == 0) {
 				put(NULL, " ");
 				snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
-				putf(i == cur && !once ? INVERT : CYAN, "%-*s", pair_w, tmp);
+				putf(i == cur && !once ? SELECTED : TITLE, "%-*s", pair_w, tmp);
 				put(NULL, "  ");
 			}
 			if (y == 0 && c->updated) {
@@ -2472,12 +2501,12 @@ static void draw_list(int last)
 					putf(NULL, "%*s", vol_w,
 					     fmt_big(tmp, sizeof tmp, c->volume));
 			} else if (y == 0) {
-				put(c->error[0] ? YELLOW : DIM,
+				put(c->error[0] ? WARN : DIM,
 				    c->error[0] ? c->error : "...");
 			}
 			if (plot && y < spark) {
 				pad_to(cols - left + 2);
-				put_line_row(y, w, c->price >= line[0].c ? GREEN : RED,
+				put_line_row(y, w, c->price >= line[0].c ? UP : DOWN,
 				             F_NONE);
 			}
 			end_row();
@@ -2503,7 +2532,7 @@ static void draw_list(int last)
 			putf(gain_color(gain), "%*s", gain_w,
 			     fmt_gain(tmp, sizeof tmp, gain));
 		if (missing)
-			put(YELLOW, " partial");
+			put(WARN, " partial");
 		end_row();
 	}
 }
@@ -2530,14 +2559,22 @@ static void draw_footer(const struct coin *c)
 		putf(ALERT, " %s ", alert_text);
 		put(NULL, " ");
 	}
+	if (theme_changed) {
+		put(DIM, "Theme ");
+		put(TITLE, theme->name);
+		putf(DIM, "  t next  \"theme = %s\" in the configuration file keeps it",
+		     theme->name);
+		end_row();
+		return;
+	}
 	if (command_error[0])
-		putf(YELLOW, "%s  ", command_error);
+		putf(WARN, "%s  ", command_error);
 	if (*error)
-		putf(YELLOW, "%s%s", error,
+		putf(WARN, "%s%s", error,
 		     view == V_CHART && c->next == NEVER ? ""
 		                                         : " - retrying, r = now");
 	else if (view == V_LIST)
-		putf(DIM, "%s select  enter chart  r refresh  q quit%s",
+		putf(DIM, "%s select  enter chart  r refresh  t theme  q quit%s",
 		     unicode ? "↑/↓" : "up/down",
 		     custom && alerts_shown ? "  * custom alert" : "");
 	else
@@ -2677,6 +2714,10 @@ static void read_keys(void)
 		alert_text[0] = command_error[0] = 0;
 		dirty = 1;
 	}
+	if (theme_changed) {
+		theme_changed = 0;
+		dirty = 1;
+	}
 	for (i = 0; i < n; i++) {
 		char ch = k[i];
 		if (ch == 27 && i + 2 < n && (k[i + 1] == '[' || k[i + 1] == 'O')) {
@@ -2707,6 +2748,9 @@ static void read_keys(void)
 		} else if (ch == 'v' && view == V_CHART) {
 			show_volume = !show_volume;
 			dirty = 1;
+		} else if (ch == 't' && use_color) {
+			theme = themes + (theme - themes + 1) % NTHEMES;
+			theme_changed = dirty = 1;
 		} else if (ch == 'r') {
 			retry_now();
 		} else if (ch == 26) {
@@ -2780,6 +2824,8 @@ static void usage(FILE *f)
 	      "  -r, --range RANGE     1h, 24h, 7d, 30d, 90d, 1y or all (default 24h)\n"
 	      "  -c, --currency CODE   quote currency (default usd)\n"
 	      "  -i, --interval SEC    refresh interval, 1-3600 (default 5)\n"
+	      "  -t, --theme NAME      default, light, colorblind, dracula, nord, gruvbox,\n"
+	      "                        solarized, green or mono\n"
 	      "      --candles         draw candles instead of a line\n"
 	      "      --volume          draw volume bars\n"
 	      "  -w, --watch           only watch the alerts, for running in the background\n"
@@ -2794,7 +2840,7 @@ static void usage(FILE *f)
 	      "\n"
 	      "Keys: up/down or tab = coin, enter = chart, esc = list,\n"
 	      "      1-7 or left/right = range, c = candles, v = volume,\n"
-	      "      r = refresh, q = quit\n"
+	      "      r = refresh, t = next theme, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dctick/config (see README)\n",
 	      f);
@@ -2949,6 +2995,13 @@ static int global_option(const char *name, const char *value)
 		if (end == value || *end || n < 1 || n > 3600)
 			die("interval must be 1-3600 seconds", value);
 		interval_ms = (int)n * 1000;
+	} else if (!strcmp(name, "theme")) {
+		int i;
+		for (i = 0; i < NTHEMES && strcasecmp(value, themes[i].name); i++)
+			;
+		if (i == NTHEMES)
+			die("unknown theme", value);
+		theme = &themes[i];
 	} else if (!strcmp(name, "candles")) {
 		candles = parse_switch(value);
 	} else if (!strcmp(name, "volume")) {
@@ -3092,6 +3145,7 @@ static void parse_args(int argc, char **argv)
 	static const struct { char key; const char *name; } valued[] = {
 		{ 'r', "range" }, { 'c', "currency" }, { 'i', "interval" },
 		{ 'a', "above" }, { 'b', "below" }, { 'm', "move" },
+		{ 't', "theme" },
 	};
 	const size_t nvalued = sizeof valued / sizeof *valued;
 	static struct coin saved[MAX_COINS], early; /* early: before any coin */
