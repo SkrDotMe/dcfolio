@@ -126,8 +126,9 @@ history; the configuration file avoids both.
 `--above` and `--below` apply to the coin before them, so each coin can have its
 own limits: `dctick btc -b 40000 night -a 0.035`. When a limit is reached, the
 terminal bell rings once, the price is highlighted, and a message stays at the
-bottom until you press a key. The alert is armed again once the price has moved
-0.5 % back. Only the price at each refresh is checked, so a spike between two
+bottom for 30 seconds or until you press a key. If your command failed, that is
+shown until you press a key. The alert is armed again once the price has moved 0.5 %
+back. Only the price at each refresh is checked, so a spike between two
 refreshes can go unnoticed. Alerts work only while dctick is running; see
 [Alerts in the background](#alerts-in-the-background) for a way to keep it so.
 
