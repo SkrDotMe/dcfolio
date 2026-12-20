@@ -69,6 +69,7 @@ dctick --json night btc           # the same values and more for scripts
 | `v` | show or hide volume |
 | `h` | [past alerts](#past-alerts) |
 | `p` | [value of all holdings](#portfolio) over time |
+| `d` | [report](#report) of how the coins did |
 | `s` | sort by change, value or name |
 | `+`, `-` | [add a coin](#adding-coins), remove the selected one |
 | `t` | next color theme |
@@ -136,6 +137,12 @@ coin. The chart shows what the amounts you own **now** were worth at past prices
 dctick does not know when you bought them. It starts where every coin has a price,
 so one young coin makes it shorter. If all coins have an average price, the total
 paid is drawn as a line.
+
+### Report
+
+Press `d` for a report of the range chosen with `1`-`7`: how much each coin and your
+holdings rose or fell, the high and the low, the volume traded, and the alerts that
+fired. The coins are listed from the best to the worst. Nothing is sent anywhere.
 
 ### Adding coins
 
