@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.9.0"
+#define VERSION       "1.9.1"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -3234,7 +3234,7 @@ static void usage(FILE *f)
 	      "      m = set a move alert, b = count it from the price now,\n"
 	      "      r = refresh, t = next theme, q = quit\n"
 	      "\n"
-	      "Configuration: ~/.config/dctick/config (see README)\n",
+	      "Configuration: ~/.config/dctick/config (see man 5 dctick)\n",
 	      f);
 }
 

@@ -1,0 +1,253 @@
+.\" SPDX-License-Identifier: MIT
+.TH DCTICK 1 2026-12-20 dctick "User Commands"
+.SH NAME
+dctick \- live cryptocurrency prices, charts and alerts in the terminal
+.SH SYNOPSIS
+.B dctick
+.RI [ options ]
+.RI [ COIN
+.RI [ "coin options" ]]...
+.SH DESCRIPTION
+.B dctick
+shows live prices, line and candle charts, trading volume, the value of your
+holdings and price alerts.
+It uses little power and works well over SSH.
+Prices come from Binance, Kraken or CoinGecko, whichever has the coin first in
+this order.
+No account is needed.
+.PP
+.I COIN
+is a ticker such as
+.B night
+or
+.BR btc ,
+or a CoinGecko id that contains a dash, such as
+.BR midnight\-3 .
+One coin opens as a chart and several as a list.
+Without coins, those in the configuration file are shown; see
+.BR dctick (5).
+.TP
+.IB COIN : AMOUNT
+also shows the value of what you hold, as in
+.BR night:5000 .
+.TP
+.IB COIN : AMOUNT @ PRICE
+also shows your profit or loss when you paid
+.I PRICE
+for one on average, as in
+.BR night:5000@0.042 .
+.PP
+Amounts on the command line are visible to other users of the machine and stay
+in the shell history.
+The configuration file avoids both.
+.SH OPTIONS
+.SS Coin options
+These apply to the coin before them, or to the first coin if none is before
+them.
+.TP
+.BR \-a ", " \-\-above " " \fIPRICE\fR
+Alert when the price rises to
+.IR PRICE .
+.TP
+.BR \-b ", " \-\-below " " \fIPRICE\fR
+Alert when the price falls to
+.IR PRICE .
+.TP
+.BR \-m ", " \-\-move " " \fIPERCENT\fR
+Alert each time the price has moved
+.IR PERCENT ,
+0.1\-100, up or down, counted from the price at the start.
+Nothing is saved.
+.SS Other options
+.TP
+.BR \-r ", " \-\-range " " \fIRANGE\fR
+Time range of the chart:
+.BR 1h ", " 24h ", " 7d ", " 30d ", " 90d ", " 1y " or " all .
+The default is
+.BR 24h .
+.TP
+.BR \-c ", " \-\-currency " " \fICODE\fR
+Quote currency, such as
+.BR eur .
+The default is
+.BR usd .
+.TP
+.BR \-i ", " \-\-interval " " \fISECONDS\fR
+Time between price updates, 1\-3600.
+The default is 5.
+.TP
+.BR \-t ", " \-\-theme " " \fINAME\fR
+Color theme:
+.BR default ", " light ", " colorblind ", " dracula ", " nord ", " gruvbox ,
+.BR solarized ", " green " or " mono .
+.TP
+.B \-\-candles
+Draw candles instead of a line.
+.TP
+.B \-\-volume
+Draw volume bars below the chart.
+.TP
+.BR \-w ", " \-\-watch
+Show nothing, only watch the alerts.
+See
+.BR "Alerts in the background" .
+.TP
+.BR \-1 ", " \-\-once
+Print once and exit.
+This is automatic when the input or output is not a terminal.
+.TP
+.BR \-l ", " \-\-line
+Print all coins on one short line and exit, for status bars.
+.TP
+.BR \-j ", " \-\-json
+Print the values as a JSON array with one object per coin and exit.
+Unknown values are
+.BR null .
+.TP
+.B \-\-ascii
+Draw with plain ASCII characters.
+.TP
+.B \-\-unicode
+Draw with Braille characters, even if the locale is not UTF\-8.
+.TP
+.B \-\-no\-color
+Do not use colors.
+.TP
+.BR \-h ", " \-\-help
+Show a short help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH KEYS
+.TP
+.BR Up ", " Down ", " Tab
+Change the coin.
+.TP
+.B Enter
+Open the chart of the selected coin.
+.TP
+.B Esc
+Return to the list.
+.TP
+.BR 1 \- 7 ", " Left ", " Right
+Change the range of the chart.
+.TP
+.B c
+Switch between a line and candles.
+.TP
+.B v
+Show or hide volume.
+.TP
+.B m
+Set the move alert of the coin: type the percentage and press
+.BR Enter .
+.B 0
+turns it off.
+.TP
+.B b
+Count the move alert from the current price.
+.TP
+.B t
+Next color theme.
+.TP
+.B r
+Refresh now.
+.TP
+.BR q ", " Ctrl\-C
+Quit.
+.SH ALERTS
+When an alert fires, the terminal bell rings, and a message stays at the bottom
+until a key is pressed.
+A command can be run as well, for example to send a push message; see
+.BR on_above ", " on_below " and " on_move
+in
+.BR dctick (5).
+Only the price at each refresh is checked, so a short spike can go unnoticed.
+.PP
+An alert at a price limit is armed again once the price has moved 0.5 % back.
+.PP
+A move alert fires when the price has moved a percentage up or down from a base
+price, however long that takes.
+The price then becomes the new base, so the next alert takes a further move of
+the same size in either direction.
+Alerts set with
+.B m
+or in the configuration file are saved, so a move that happens while
+.B dctick
+is not running is noticed at the next start.
+.SS Alerts in the background
+.B dctick \-\-watch
+needs no terminal.
+It follows the coins that have an alert, writes a line to its output when one
+fires, runs the commands and keeps trying when the network is down.
+It notices move alerts that are set with
+.B m
+in another
+.B dctick
+at once, if the coin is listed in the configuration file.
+Other changes to the configuration need a restart.
+.PP
+While it runs, the live view still shows the alerts of the configuration file,
+but each command is run only once.
+The source package contains
+.IR dctick.service ,
+which runs it as a systemd user service.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+A coin was not found or a price could not be fetched.
+.TP
+.B 2
+Mistake on the command line or in the configuration file.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+If set and not empty, no colors are used.
+.TP
+.BR LC_ALL ", " LC_CTYPE ", " LANG
+Braille characters are used when the locale is UTF\-8.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_STATE_HOME
+Directories that replace
+.I \(ti/.config
+and
+.IR \(ti/.local/state .
+.TP
+.B XDG_RUNTIME_DIR
+Directory of the lock file that tells the live view that
+.B \-\-watch
+is running.
+.SH FILES
+.TP
+.I \(ti/.config/dctick/config
+Configuration file, see
+.BR dctick (5).
+It is never written.
+.TP
+.I \(ti/.local/state/dctick/
+Move alerts, one file for each coin and currency.
+.SH EXAMPLES
+.TP
+.B dctick night
+Live chart of NIGHT.
+.TP
+.B dctick btc eth night \-c eur
+List of three coins in euros.
+.TP
+.B dctick night \-r 7d \-\-candles \-\-volume
+Candles and volume of seven days.
+.TP
+.B dctick btc \-b 40000 night \-a 0.035
+Alert when BTC falls to 40000 or NIGHT rises to 0.035.
+.TP
+.B dctick \-\-line night btc
+Print for example
+.RB \(dq "NIGHT 0.03270 \-5.4%  BTC 43339.61 \-4.3%" \(dq.
+.SH NOTES
+Prices come from third parties and may be delayed or wrong.
+This is not financial advice.
+.SH SEE ALSO
+.BR dctick (5)
