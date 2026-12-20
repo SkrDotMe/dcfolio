@@ -59,17 +59,10 @@ Without it, the first price seen is used.
 Needs
 .BR move .
 .PP
-A move alert can also be changed with the keys
-.B m
-and
-.B b
-in
+Alerts can also be changed, and coins added and removed, with the keys of
 .BR dctick (1).
-Such a change stays in force until
-.B move
-or
-.B base
-of the coin is changed in this file.
+A changed alert stays in force until the same setting of the coin is changed in
+this file.
 .PP
 Prices are in the currency of the file and use a point for decimals.
 They are ignored when another currency is chosen on the command line.
@@ -120,6 +113,23 @@ Only in
 Price from which it moved.
 Only in
 .BR on_move .
+.SH QUIET HOURS
+.TP
+.BI "quiet = " FROM \- TO
+Run no commands between these times of the day, such as
+.B 23\-07
+or
+.BR 22:30\-7:15 ,
+and do not ring the terminal bell.
+Alerts are still shown and kept.
+.TP
+.BI "on_summary = " COMMAND
+Command to run once after the quiet hours if there were alerts.
+In it,
+.B %summary%
+is replaced by the alerts in short and
+.B %count%
+by their number.
 .SH DISPLAY
 .TP
 .BI "currency = " CODE
@@ -140,6 +150,13 @@ The default is 5.
 .BI "theme = " NAME
 .BR default ", " light ", " colorblind ", " dracula ", " nord ", " gruvbox ,
 .BR solarized ", " green " or " mono .
+.TP
+.BI "sort = " ORDER
+Order of the list:
+.BR config ", " change ", " value " or " name .
+The default is
+.BR config ,
+the order in this file.
 .TP
 .BR "candles = yes" | no
 Draw candles instead of a line.
