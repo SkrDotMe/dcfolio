@@ -14,7 +14,8 @@ coin = eth
 #   avg    average price you paid for one; shows your profit or loss
 #   above  alert when the price rises to this
 #   below  alert when the price falls to this
-#   move   alert each time the price has moved this much up or down
+#   move   alert each time the price has moved this much up or down; can also
+#          be set with the m key in dctick
 #   base   price to count the first move from; without it, the first one seen
 # Prices are in the currency chosen below. Use a point for decimals.
 #coin = night hold=5000 avg=0.042 above=0.035 below=0.025
