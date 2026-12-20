@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.10.0"
+#define VERSION       "1.10.1"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -2630,9 +2630,9 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	const int nlevels = sizeof levels / sizeof *levels;
 	static double label[MAX_ROWS];
 	static unsigned char fill[MAX_ROWS];
-	double low, high, lo, hi, step, tick, max_volume = 0;
+	double span, bottom, top, lo, hi, step, tick, max_volume = 0;
 	int64_t t0, t1;
-	int i, y, w, dec, width, price_row, vh = 0;
+	int i, y, w, dec, width, price_row, pair, vh = 0;
 	char tmp[80];
 
 	if (show_volume && has_volume(c) && h >= 6)
@@ -2646,12 +2646,20 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 		lo -= hi * 0.005;
 		hi += hi * 0.005;
 	}
-	/* Make room for limits that are not too far away to squeeze the chart. */
-	low = lo - (hi - lo) / 2;
-	high = hi + (hi - lo) / 2;
+	/*
+	 * Make room for limits that are not too far away to squeeze the chart.
+	 * The two limits of a move alert are shown together, so they may be
+	 * a little further.
+	 */
+	bottom = lo;
+	top = hi;
+	span = hi - lo;
+	pair = levels[2].v > 0 && levels[2].v <= top + span &&
+	       levels[3].v >= bottom - span;
 	for (i = 0; i < nlevels; i++) {
 		const double v = levels[i].v;
-		if (v <= 0 || v < low || v > high)
+		const double room = pair && (i == 2 || i == 3) ? span : span / 2;
+		if (v <= 0 || v < bottom - room || v > top + room)
 			continue;
 		if (v < lo)
 			lo = v;
