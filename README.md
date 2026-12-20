@@ -17,8 +17,12 @@ You need a C compiler, make and the OpenSSL 3 development files
 
 ```sh
 make
-sudo make install          # optional, installs to /usr/local/bin
+sudo make install          # optional, installs to /usr/local
 ```
+
+This also installs the manual pages: `man dctick` for the program and
+`man 5 dctick` for the configuration file. Without installing, read them with
+`man ./dctick.1`. `sudo make uninstall` removes everything again.
 
 ## Usage
 

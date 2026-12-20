@@ -1,0 +1,166 @@
+.\" SPDX-License-Identifier: MIT
+.TH DCTICK 5 2026-12-20 dctick "File Formats"
+.SH NAME
+dctick \- configuration file of dctick
+.SH SYNOPSIS
+.I \(ti/.config/dctick/config
+.SH DESCRIPTION
+.BR dctick (1)
+reads this file at startup if it exists.
+If
+.B XDG_CONFIG_HOME
+is set, the file is
+.IR $XDG_CONFIG_HOME/dctick/config .
+.PP
+Each line has the form
+.IB name " = " value \fR.
+Empty lines are ignored, and a
+.B #
+at the start of a word begins a comment.
+Options on the command line override the file.
+.PP
+.B dctick
+never changes this file.
+.SH COINS
+.TP
+.BI "coin = " COIN " \fR[\fP" setting = "value\fR]...\fP"
+A coin to show, one per line, at most 16.
+.I COIN
+is a ticker, or a CoinGecko id that contains a dash.
+Settings have no spaces around the
+.BR = .
+.PP
+Coins on the command line replace the listed ones, but keep the settings given
+for them here.
+The settings are:
+.TP
+.BI hold= AMOUNT
+Amount you own.
+Its value and the total are shown.
+.TP
+.BI avg= PRICE
+Average price you paid for one.
+Your profit or loss is shown.
+Needs
+.BR hold .
+.TP
+.BI above= PRICE
+Alert when the price rises to this.
+.TP
+.BI below= PRICE
+Alert when the price falls to this.
+.TP
+.BI move= PERCENT
+Alert each time the price has moved this much up or down, 0.1\-100.
+.TP
+.BI base= PRICE
+Price from which the first move is counted.
+Without it, the first price seen is used.
+Needs
+.BR move .
+.PP
+A move alert can also be changed with the keys
+.B m
+and
+.B b
+in
+.BR dctick (1).
+Such a change stays in force until
+.B move
+or
+.B base
+of the coin is changed in this file.
+.PP
+Prices are in the currency of the file and use a point for decimals.
+They are ignored when another currency is chosen on the command line.
+.SH COMMANDS
+.TP
+.BI "on_above = " COMMAND
+.TQ
+.BI "on_below = " COMMAND
+.TQ
+.BI "on_move = " COMMAND
+Command to run when an alert of that kind fires.
+.PP
+Quotes group words as in a shell, but no shell is involved, so aliases,
+.BR \(ti ,
+pipes and variables do not work.
+Put those in a script and run that.
+The output is discarded.
+Commands are not run with
+.BR \-\-once ", " \-\-line " or " \-\-json .
+.PP
+These are replaced in the command:
+.TP
+.B %coin%
+Ticker, such as NIGHT.
+.TP
+.B %price%
+Current price.
+.TP
+.B %limit%
+Limit that was reached: a price, or a percentage in
+.BR on_move .
+.TP
+.B %currency%
+Currency of the price.
+.TP
+.B %change%
+Change in 24 hours, such as +4.2%.
+.TP
+.B %time%
+Time of the price, such as 20:19:07.
+.TP
+.B %move%
+Size of the move, such as +5.31%.
+Only in
+.BR on_move .
+.TP
+.B %base%
+Price from which it moved.
+Only in
+.BR on_move .
+.SH DISPLAY
+.TP
+.BI "currency = " CODE
+Quote currency.
+The default is
+.BR usd .
+.TP
+.BI "range = " RANGE
+Range of the chart at startup:
+.BR 1h ", " 24h ", " 7d ", " 30d ", " 90d ", " 1y " or " all .
+The default is
+.BR 24h .
+.TP
+.BI "interval = " SECONDS
+Time between price updates, 1\-3600.
+The default is 5.
+.TP
+.BI "theme = " NAME
+.BR default ", " light ", " colorblind ", " dracula ", " nord ", " gruvbox ,
+.BR solarized ", " green " or " mono .
+.TP
+.BR "candles = yes" | no
+Draw candles instead of a line.
+The default is
+.BR no .
+.TP
+.BR "volume = yes" | no
+Draw volume bars below the chart.
+The default is
+.BR no .
+.SH EXAMPLES
+.EX
+coin = night hold=5000 avg=0.042 above=0.035 below=0.030
+coin = btc hold=0.05 avg=39500
+coin = eth move=5%
+
+on_above = ntfy publish mytopic "%coin% rose above %limit%"
+on_move = ntfy publish mytopic "%coin% moved %move% to %price%"
+
+currency = eur
+theme = nord
+.EE
+.SH SEE ALSO
+.BR dctick (1)
