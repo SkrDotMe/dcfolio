@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.9.1"
+#define VERSION       "1.9.2"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -50,6 +50,7 @@
 #define DUE_SLACK     300     /* ms, lets neighbouring refreshes share a wakeup */
 #define LIST_HISTORY  1800000 /* ms between sparkline updates */
 #define CHANGE_MAXAGE 21600000 /* ms, see needed_history() */
+#define MESSAGE_TIME  30000   /* ms a message stays at the bottom */
 #define NEVER         INT64_MAX
 
 enum { R_1H, R_24H, R_7D, R_30D, R_90D, R_1Y, R_ALL, NRANGES };
@@ -125,7 +126,10 @@ static int once, line_mode, json_mode, use_color = 1, unicode;
 static int watch; /* only alerts, no display */
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
+static const char left_to_watcher[] = "command left to dctick --watch";
 static char notice[160]; /* answer to a key, shown until the next one */
+static double notice_down, notice_up; /* prices at its end, 0 = none */
+static int64_t alert_until, notice_until; /* monotonic ms */
 static int asking; /* for the size of a move alert */
 static char answer[8];
 static int bell, theme_changed;
@@ -1220,11 +1224,11 @@ static void fire_alert(const struct coin *c, const struct command *cmd,
 	bell = 1;
 	snprintf(alert_text, sizeof alert_text, "ALERT %s %s at %s", c->sym, what,
 	         clock_text(c->updated, stamp, sizeof stamp));
+	alert_until = mono_ms() + MESSAGE_TIME;
 	if (once || !cmd) /* status bars would repeat it on every run */
 		return;
 	if (!watch && !sole && cmd->argv[0] && watcher_running())
-		snprintf(command_error, sizeof command_error,
-		         "command left to dctick --watch");
+		strcpy(command_error, left_to_watcher);
 	else
 		run_command(cmd, c, limit, move, base);
 }
@@ -1363,11 +1367,13 @@ static double move_limit(const struct coin *c, int side)
 	return c->move > 0 ? c->base * (1 + side * c->move / 100) : 0;
 }
 
-/* old: the base price before this one, 0 = none */
+/*
+ * Everything but the next limits, which follow if there is a base price.
+ * old: the base price before this one, 0 = none
+ */
 static void describe_move(char *out, size_t size, const struct coin *c,
                           double old)
 {
-	const double up = move_limit(c, 1), down = move_limit(c, -1);
 	char was[40] = "";
 
 	if (c->move <= 0) {
@@ -1381,17 +1387,23 @@ static void describe_move(char *out, size_t size, const struct coin *c,
 	}
 	if (old > 0 && old != c->base)
 		snprintf(was, sizeof was, " (was %.*f)", price_decimals(old), old);
-	snprintf(out, size, "%s move alert %.4g%% from %.*f%s, next at %.*f and %.*f",
-	         c->sym, c->move, price_decimals(c->base), c->base, was,
-	         price_decimals(down), down, price_decimals(up), up);
+	snprintf(out, size, "%s move alert %.4g%% from %.*f%s, next at ", c->sym,
+	         c->move, price_decimals(c->base), c->base, was);
 }
 
 static void log_move(const struct coin *c, double old)
 {
+	const double up = move_limit(c, 1), down = move_limit(c, -1);
 	char text[160];
+	size_t n;
+
 	if (!watch)
 		return;
 	describe_move(text, sizeof text, c, old);
+	n = strlen(text);
+	if (up > 0)
+		snprintf(text + n, sizeof text - n, "%.*f and %.*f",
+		         price_decimals(down), down, price_decimals(up), up);
 	log_line(stdout, text);
 }
 
@@ -1451,6 +1463,9 @@ static void set_move(struct coin *c, double move, int new_base)
 	write_saved(c, fd, &b);
 	close_saved(fd);
 	describe_move(notice, sizeof notice, c, old);
+	notice_down = move_limit(c, -1);
+	notice_up = move_limit(c, 1);
+	notice_until = mono_ms() + MESSAGE_TIME;
 	dirty = 1;
 }
 
@@ -2910,6 +2925,11 @@ static void draw_footer(const struct coin *c)
 		putf(WARN, "%s  ", command_error);
 	if (notice[0]) {
 		put(NULL, notice);
+		if (notice_up > 0) {
+			putf(DOWN, "%.*f", price_decimals(notice_down), notice_down);
+			put(NULL, " and ");
+			putf(UP, "%.*f", price_decimals(notice_up), notice_up);
+		}
 		end_row();
 		return;
 	}
@@ -3136,6 +3156,7 @@ static void read_keys(void)
 		} else if (ch == 't' && use_color) {
 			theme = themes + (theme - themes + 1) % NTHEMES;
 			theme_changed = dirty = 1;
+			notice_until = mono_ms() + MESSAGE_TIME;
 		} else if (ch == 'b' && coins[cur].move > 0) {
 			if (coins[cur].updated)
 				set_move(&coins[cur], coins[cur].move, 1);
@@ -3148,6 +3169,29 @@ static void read_keys(void)
 			suspend_req = 1;
 		}
 	}
+}
+
+/* Remove old messages. Returns when the next one goes. */
+static int64_t expire_messages(void)
+{
+	const int64_t now = mono_ms();
+	int64_t next = NEVER;
+
+	if (alert_text[0] && now >= alert_until) {
+		alert_text[0] = 0;
+		if (!strcmp(command_error, left_to_watcher)) /* not a problem */
+			command_error[0] = 0;
+		dirty = 1;
+	}
+	if ((notice[0] || theme_changed) && !asking && now >= notice_until) {
+		theme_changed = notice[0] = 0;
+		dirty = 1;
+	}
+	if (alert_text[0])
+		next = alert_until;
+	if ((notice[0] || theme_changed) && !asking && notice_until < next)
+		next = notice_until;
+	return next;
 }
 
 static void on_signal(int sig)
@@ -3849,6 +3893,7 @@ int main(int argc, char **argv)
 	tui_enter();
 	while (!quit) {
 		struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+		int64_t wait, expiry;
 
 		if (suspend_req) {
 			suspend_req = 0;
@@ -3857,6 +3902,7 @@ int main(int argc, char **argv)
 			tui_enter();
 		}
 		reap_commands();
+		expiry = expire_messages();
 		if (dirty || resized)
 			render();
 		if (work())
@@ -3869,7 +3915,10 @@ int main(int argc, char **argv)
 				fprintf(stderr, "dctick: %s\n", coins[i].error);
 			return 1;
 		}
-		if (wait_fds(&p, 1, idle_time()) > 0)
+		wait = idle_time();
+		if (expiry != NEVER && expiry - mono_ms() < wait)
+			wait = expiry - mono_ms();
+		if (wait_fds(&p, 1, wait) > 0)
 			read_keys();
 	}
 	return 0;
