@@ -14,19 +14,21 @@ coin = eth
 #   avg    average price you paid for one; shows your profit or loss
 #   above  alert when the price rises to this
 #   below  alert when the price falls to this
-#   move   alert when the price moves this much in this time (5m-24h)
+#   move   alert each time the price has moved this much up or down
+#   base   price to count the first move from; without it, the first one seen
 # Prices are in the currency chosen below. Use a point for decimals.
 #coin = night hold=5000 avg=0.042 above=0.035 below=0.025
 #coin = btc hold=0.05 avg=39500
-#coin = eth move=5%/1h
+#coin = eth move=5%
+#coin = sol move=10% base=150
 
 # Command to run when an alert of the coin fires, for example to send a push
 # message with ntfy. It is run directly, not through a shell.
 # Available: %coin% %price% %limit% %currency% %change% %time%
-# and in on_move also %move% %window%
+# and in on_move also %move% %base%
 #on_above = ntfy publish mytopic "%coin% rose above %limit% and is now %price%"
 #on_below = ntfy publish mytopic "%coin% fell below %limit% and is now %price%"
-#on_move = ntfy publish mytopic "%coin% moved %move% in %window% to %price%"
+#on_move = ntfy publish mytopic "%coin% moved %move% from %base% to %price%"
 
 # Quote currency: usd, eur, ...
 currency = usd

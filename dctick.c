@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -33,7 +34,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.7.0"
+#define VERSION       "1.8.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -48,7 +49,6 @@
 #define DUE_SLACK     300     /* ms, lets neighbouring refreshes share a wakeup */
 #define LIST_HISTORY  1800000 /* ms between sparkline updates */
 #define CHANGE_MAXAGE 21600000 /* ms, see needed_history() */
-#define MOVE_SLOTS    60      /* parts of the time window of a move alert */
 #define NEVER         INT64_MAX
 
 enum { R_1H, R_24H, R_7D, R_30D, R_90D, R_1Y, R_ALL, NRANGES };
@@ -95,7 +95,10 @@ struct coin {
 	double change;        /* 24h, percent; NaN = not known yet */
 	double above, below;  /* alert limits, 0 = none */
 	double move;          /* alert when it moves this many percent, 0 = none */
-	int move_span;        /* within this many seconds */
+	double base;          /* from this price, 0 = not known yet */
+	double base_given;    /* base price in the configuration, 0 = none */
+	int own_move;         /* move given on the command line: nothing is saved */
+	int unsaved;          /* the base price could not be saved */
 	double hold;          /* amount owned, 0 = none */
 	double avg;           /* average purchase price, 0 = not given */
 	int alert;            /* 1 = fired above, -1 = fired below */
@@ -120,6 +123,7 @@ static int once, line_mode, json_mode, use_color = 1, unicode;
 static int watch; /* only alerts, no display */
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
+static char notice[160]; /* answer to a key, shown until the next one */
 static int bell, theme_changed;
 
 static volatile sig_atomic_t quit, resized = 1;
@@ -1029,7 +1033,7 @@ static int children;
 
 static const char *const placeholders[] = {
 	"coin", "price", "limit", "currency", "change", "time",
-	"move", "window", /* only for on_move */
+	"move", "base", /* only for on_move */
 };
 enum {
 	NPLACEHOLDERS = sizeof placeholders / sizeof *placeholders,
@@ -1055,22 +1059,13 @@ static size_t placeholder_at(const char *s, int *which)
 	return n + 2;
 }
 
-/* A time window in the form it was given, e.g. 30m or 2h */
-static const char *fmt_span(char *out, size_t size, int seconds)
-{
-	const int hours = seconds % 3600 == 0;
-	snprintf(out, size, "%d%c", seconds / (hours ? 3600 : 60),
-	         hours ? 'h' : 'm');
-	return out;
-}
-
 /*
  * Start the command without a shell: every word of the template stays one
  * argument whatever the values are. Output is discarded to keep the screen
  * intact, and nobody waits for the command here; see reap_commands().
  */
 static void run_command(const struct command *cmd, const struct coin *c,
-                        double limit, double move)
+                        double limit, double move, double base)
 {
 	static char text[MAX_LINE * 4];
 	char values[NPLACEHOLDERS][32], *argv[MAX_ARGS + 1];
@@ -1095,7 +1090,7 @@ static void run_command(const struct command *cmd, const struct coin *c,
 		snprintf(values[4], sizeof values[4], "%+.1f%%", c->change);
 	clock_text(c->updated, values[5], sizeof values[5]);
 	snprintf(values[6], sizeof values[6], "%+.2f%%", move);
-	fmt_span(values[7], sizeof values[7], c->move_span);
+	snprintf(values[7], sizeof values[7], "%.*f", price_decimals(base), base);
 
 	for (i = 0; cmd->argv[i]; i++) {
 		const char *s = cmd->argv[i];
@@ -1197,9 +1192,14 @@ static void log_line(FILE *f, const char *text)
 	fprintf(f, "%s %s\n", stamp, text);
 }
 
-/* what: the reason in words, such as "above 0.035" */
+/*
+ * what: the reason in words, such as "above 0.035"
+ * cmd: NULL if another dctick has run it
+ * sole: no other dctick will report the same
+ */
 static void fire_alert(const struct coin *c, const struct command *cmd,
-                       const char *what, double limit, double move)
+                       const char *what, double limit, double move, double base,
+                       int sole)
 {
 	char stamp[12], text[160];
 
@@ -1211,13 +1211,13 @@ static void fire_alert(const struct coin *c, const struct command *cmd,
 	bell = 1;
 	snprintf(alert_text, sizeof alert_text, "ALERT %s %s at %s", c->sym, what,
 	         clock_text(c->updated, stamp, sizeof stamp));
-	if (once) /* status bars would repeat it on every run */
+	if (once || !cmd) /* status bars would repeat it on every run */
 		return;
-	if (!watch && !c->own_limits && cmd->argv[0] && watcher_running())
+	if (!watch && !sole && cmd->argv[0] && watcher_running())
 		snprintf(command_error, sizeof command_error,
 		         "command left to dctick --watch");
 	else
-		run_command(cmd, c, limit, move);
+		run_command(cmd, c, limit, move, base);
 }
 
 static int beyond_limit(const struct coin *c)
@@ -1229,51 +1229,219 @@ static int beyond_limit(const struct coin *c)
 	return c->below > 0 && c->price <= c->below ? -1 : 0;
 }
 
-/*
- * Compare the price with the lowest and the highest one within the time window.
- * After an alert the comparison starts over, so the next one takes a further
- * move of the same size.
- */
-static void check_move(const struct coin *c)
-{
-	static struct slot { int64_t n; double lo, hi; } seen[MAX_COINS][MOVE_SLOTS];
-	struct slot *slots = seen[c - coins], *s;
-	const int64_t now = c->updated / (c->move_span / MOVE_SLOTS);
-	double lo = c->price, hi = c->price, up, down, move;
-	char what[40], span[16];
+/* The base price of a move alert as it is saved between runs. */
+struct base {
+	double price; /* 0 = none saved */
+	double from;  /* the one before it if an alert moved it, otherwise 0 */
+	double given; /* the configured one when this was saved */
+};
 
-	s = &slots[now % MOVE_SLOTS];
-	if (s->n != now)
-		*s = (struct slot){ now, lo, hi };
-	if (c->price < s->lo)
-		s->lo = c->price;
-	if (c->price > s->hi)
-		s->hi = c->price;
-	for (s = slots; s < slots + MOVE_SLOTS; s++) {
-		if (s->n <= now - MOVE_SLOTS || s->n > now)
-			continue;
-		if (s->lo < lo)
-			lo = s->lo;
-		if (s->hi > hi)
-			hi = s->hi;
+/* Without its file an alert still works, but starts over in the next run. */
+static void base_unsaved(struct coin *c)
+{
+	snprintf(command_error, sizeof command_error,
+	         "cannot save the base price of %s: %s", c->sym, strerror(errno));
+	c->unsaved = 1;
+}
+
+/*
+ * Open and lock the file with the base price. The live view and "dctick
+ * --watch" share it, so only the one that notices a move first reports it.
+ */
+static int open_base(struct coin *c, int writable)
+{
+	const char *dir = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+	const int flags = O_CLOEXEC | (writable ? O_RDWR | O_CREAT : O_RDONLY);
+	char path[600], *p;
+	int fd, n;
+
+	if (c->own_move || c->unsaved)
+		return -1;
+	if (dir && *dir == '/')
+		n = snprintf(path, sizeof path, "%s", dir);
+	else
+		n = snprintf(path, sizeof path, "%s/.local/state", home ? home : "");
+	if (n < (int)sizeof path)
+		n += snprintf(path + n, sizeof path - (size_t)n, "/dctick/%s_%s.base",
+		              c->arg, currency);
+	if (n >= (int)sizeof path) {
+		errno = ENAMETOOLONG;
+		fd = -1;
+	} else {
+		fd = open(path, flags, 0600);
+		if (fd < 0 && errno == ENOENT && writable) {
+			for (p = path + 1; (p = strchr(p, '/')); p++) {
+				*p = 0;
+				mkdir(path, 0700);
+				*p = '/';
+			}
+			fd = open(path, flags, 0600);
+		}
 	}
-	up = (c->price / lo - 1) * 100;
-	down = (1 - c->price / hi) * 100;
-	move = up >= down ? up : -down;
-	if (up < c->move && down < c->move)
+	if (fd >= 0)
+		flock(fd, writable ? LOCK_EX : LOCK_SH);
+	else if (writable)
+		base_unsaved(c);
+	return fd;
+}
+
+static struct base read_base(int fd)
+{
+	struct base b = { 0, 0, 0 };
+	char text[100];
+	ssize_t n = fd < 0 ? 0 : pread(fd, text, sizeof text - 1, 0);
+
+	text[n > 0 ? n : 0] = 0;
+	if (sscanf(text, "%lf %lf %lf", &b.price, &b.from, &b.given) < 1 ||
+	    !valid_price(b.price))
+		return (struct base){ 0, 0, 0 };
+	if (!valid_price(b.from))
+		b.from = 0;
+	if (!valid_price(b.given))
+		b.given = 0;
+	return b;
+}
+
+static void write_base(struct coin *c, int fd, const struct base *b)
+{
+	char text[100];
+	const int n = snprintf(text, sizeof text, "%.17g %.17g %.17g\n", b->price,
+	                       b->from, b->given);
+	if (fd >= 0 && (pwrite(fd, text, (size_t)n, 0) != n || ftruncate(fd, n)))
+		base_unsaved(c);
+}
+
+/* Where a move alert fires next: side 1 = above the base price, -1 = below. */
+static double move_limit(const struct coin *c, int side)
+{
+	return c->move > 0 ? c->base * (1 + side * c->move / 100) : 0;
+}
+
+/* old: the base price before this one, 0 = none */
+static void describe_base(char *out, size_t size, const struct coin *c,
+                          double old)
+{
+	const double up = move_limit(c, 1), down = move_limit(c, -1);
+	char was[40] = "";
+
+	if (old > 0)
+		snprintf(was, sizeof was, " (was %.*f)", price_decimals(old), old);
+	snprintf(out, size, "%s base price %.*f%s, alerts at %.*f and %.*f", c->sym,
+	         price_decimals(c->base), c->base, was, price_decimals(down), down,
+	         price_decimals(up), up);
+}
+
+static void log_base(const struct coin *c, double old)
+{
+	char text[160];
+	if (!watch)
 		return;
-	memset(slots, 0, sizeof seen[0]);
-	slots[now % MOVE_SLOTS] = (struct slot){ now, c->price, c->price };
-	snprintf(what, sizeof what, "%+.2f%% in %s", move,
-	         fmt_span(span, sizeof span, c->move_span));
-	fire_alert(c, &on_move, what, c->move, move);
+	describe_base(text, sizeof text, c, old);
+	log_line(stdout, text);
+}
+
+/* The price now becomes the base price of the move alert. */
+static void set_base(struct coin *c)
+{
+	const double old = c->base;
+	struct base b;
+	int fd;
+
+	dirty = 1;
+	if (c->move <= 0) {
+		snprintf(notice, sizeof notice, "%s has no move alert, see --move",
+		         c->sym);
+		return;
+	}
+	if (!c->updated)
+		return;
+	fd = open_base(c, 1);
+	b = read_base(fd);
+	if (b.price <= 0)
+		b.given = c->base_given;
+	b.price = c->base = c->price;
+	b.from = 0;
+	write_base(c, fd, &b);
+	if (fd >= 0)
+		close(fd);
+	describe_base(notice, sizeof notice, c, old);
+}
+
+static void fire_move(const struct coin *c, const struct command *cmd,
+                      double from, double to, int sole)
+{
+	const double move = (to / from - 1) * 100;
+	char what[64];
+	snprintf(what, sizeof what, "%+.2f%% from %.*f", move,
+	         price_decimals(from), from);
+	fire_alert(c, cmd, what, c->move, move, from, sole);
+}
+
+/*
+ * Compare the price with the base price. An alert makes the price the new base,
+ * so the next alert takes a further move of the same size, either way.
+ */
+static void check_move(struct coin *c)
+{
+	const double old = c->base;
+	struct base b;
+	double move;
+	int fd = open_base(c, !once), sole;
+
+	b = read_base(fd);
+	if (once) { /* only shown */
+		c->base = b.price > 0 && (c->base_given <= 0 || b.given == c->base_given)
+		          ? b.price : c->base_given;
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	if (old <= 0) {
+		/* Once applied, a configured price gives way to the saved one. */
+		if (c->base_given > 0 && b.given != c->base_given)
+			b.price = 0;
+		if (b.price <= 0 || b.given != c->base_given) {
+			if (b.price <= 0)
+				b.price = c->base_given > 0 ? c->base_given : c->price;
+			b.from = 0;
+			b.given = c->base_given;
+			write_base(c, fd, &b);
+		}
+		c->base = b.price;
+		log_base(c, 0);
+	} else if (b.price <= 0) { /* not saved, or the file was removed */
+		b = (struct base){ old, 0, c->base_given };
+		write_base(c, fd, &b);
+	} else if (b.price != old) { /* another dctick changed it */
+		c->base = b.price;
+		if (b.from > 0)
+			fire_move(c, NULL, b.from, b.price, 0);
+		else
+			log_base(c, old);
+	}
+
+	move = (c->price / c->base - 1) * 100;
+	if (move < 0)
+		move = -move;
+	if (move + 1e-9 < c->move) {
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	b.from = c->base;
+	b.price = c->base = c->price;
+	write_base(c, fd, &b);
+	sole = c->own_move || (fd >= 0 && !c->unsaved);
+	if (fd >= 0)
+		close(fd);
+	fire_move(c, &on_move, b.from, b.price, sole);
 }
 
 static void check_alert(struct coin *c)
 {
 	int hit = beyond_limit(c);
 
-	if (c->move > 0)
+	if (c->move > 0 && c->updated)
 		check_move(c);
 
 	if (hit && hit != c->alert) {
@@ -1281,7 +1449,8 @@ static void check_alert(struct coin *c)
 		char what[32];
 		snprintf(what, sizeof what, "%s %.10g", hit > 0 ? "above" : "below",
 		         limit);
-		fire_alert(c, hit > 0 ? &on_above : &on_below, what, limit, 0);
+		fire_alert(c, hit > 0 ? &on_above : &on_below, what, limit, 0, 0,
+		           c->own_limits);
 	}
 	/* Re-arm only after a clear retreat, so hovering does not ring twice. */
 	if (hit)
@@ -1843,13 +2012,13 @@ static void raster_line(double lo, double hi, int w, int h)
 }
 
 /* What a row of the chart shows where the price does not cover it. */
-enum fill { F_NONE, F_GRID, F_ABOVE, F_BELOW, F_AVERAGE };
+enum fill { F_NONE, F_GRID, F_ABOVE, F_BELOW, F_AVERAGE, F_BASE };
 
 static void put_empty(int x, enum fill fill)
 {
 	if (fill == F_ABOVE || fill == F_BELOW)
 		put(WARN, unicode ? "─" : "-");
-	else if (fill == F_AVERAGE)
+	else if (fill == F_AVERAGE || fill == F_BASE)
 		put(AVERAGE, unicode ? "╌" : "-");
 	else if (fill == F_GRID && x % 4 == 0)
 		put(DIM, unicode ? "·" : ".");
@@ -2017,9 +2186,14 @@ static int has_volume(const struct coin *c)
 /* Draws h rows and the time axis below them. */
 static void draw_chart(const struct coin *c, const struct series *s, int h)
 {
-	static const char *const marks[2][5] = { { "", "", ">", "<", "@" },
-	                                         { "", "", "≥", "≤", "@" } };
-	const double level[] = { 0, 0, c->above, c->below, c->avg };
+	static const char *const marks[2][6] = { { "", "", ">", "<", "@", "=" },
+	                                         { "", "", "≥", "≤", "@", "=" } };
+	const struct { double v; unsigned char fill; } levels[] = {
+		{ c->above, F_ABOVE }, { c->below, F_BELOW },
+		{ move_limit(c, 1), F_ABOVE }, { move_limit(c, -1), F_BELOW },
+		{ c->avg, F_AVERAGE }, { c->move > 0 ? c->base : 0, F_BASE },
+	};
+	const int nlevels = sizeof levels / sizeof *levels;
 	static double label[MAX_ROWS];
 	static unsigned char fill[MAX_ROWS];
 	double low, high, lo, hi, step, tick, max_volume = 0;
@@ -2041,13 +2215,14 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	/* Make room for limits that are not too far away to squeeze the chart. */
 	low = lo - (hi - lo) / 2;
 	high = hi + (hi - lo) / 2;
-	for (i = F_ABOVE; i <= F_AVERAGE; i++) {
-		if (level[i] <= 0 || level[i] < low || level[i] > high)
+	for (i = 0; i < nlevels; i++) {
+		const double v = levels[i].v;
+		if (v <= 0 || v < low || v > high)
 			continue;
-		if (level[i] < lo)
-			lo = level[i];
-		if (level[i] > hi)
-			hi = level[i];
+		if (v < lo)
+			lo = v;
+		if (v > hi)
+			hi = v;
 	}
 	step = nice_step((hi - lo) / (h / 3 > 2 ? h / 3 : 2));
 	/* Leave a little slack so that a new high or low rarely rescales. */
@@ -2080,11 +2255,13 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 			label[ypos(tick, lo, hi, h)] = tick;
 			fill[ypos(tick, lo, hi, h)] = F_GRID;
 		}
-	for (i = F_AVERAGE; i >= F_ABOVE; i--) /* limits hide the average */
-		if (level[i] > 0 && level[i] >= lo && level[i] <= hi) {
-			label[ypos(level[i], lo, hi, h)] = level[i];
-			fill[ypos(level[i], lo, hi, h)] = (unsigned char)i;
+	for (i = nlevels - 1; i >= 0; i--) { /* limits hide the rest */
+		const double v = levels[i].v;
+		if (v > 0 && v >= lo && v <= hi) {
+			label[ypos(v, lo, hi, h)] = v;
+			fill[ypos(v, lo, hi, h)] = levels[i].fill;
 		}
+	}
 	price_row = ypos(c->price, lo, hi, h);
 
 	for (y = 0; y < h; y++) {
@@ -2099,7 +2276,7 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 			putf(beyond_limit(c) ? ALERT : SELECTED, " %*s ", width,
 			     fmt_price(tmp, sizeof tmp, c->price, dec));
 		} else if (fill[y] >= F_ABOVE) {
-			putf(fill[y] == F_AVERAGE ? AVERAGE : WARN, " %s%*s",
+			putf(fill[y] >= F_AVERAGE ? AVERAGE : WARN, " %s%*s",
 			     marks[unicode][fill[y]], width,
 			     fmt_price(tmp, sizeof tmp, label[y], dec));
 		} else if (label[y] > 0) {
@@ -2193,14 +2370,26 @@ static int text_width(const char *s)
 	return n;
 }
 
+/* How much is told about a move alert besides its size. */
+enum detail { D_NONE, D_LIMITS, D_BASE };
+
 /* The limits of a coin, or "". A custom command is marked with custom. */
 static const char *fmt_alerts(char *out, size_t size, const struct coin *c,
                               const char *above, const char *below,
-                              const char *move, const char *custom)
+                              const char *move, const char *custom,
+                              enum detail detail)
 {
-	char span[16];
+	const double up = move_limit(c, 1), down = move_limit(c, -1);
+	char limits[80] = "";
 	int n = 0;
 	*out = 0;
+	if (up > 0 && detail == D_BASE)
+		snprintf(limits, sizeof limits, " from %.*f: %.*f / %.*f",
+		         price_decimals(c->base), c->base, price_decimals(down), down,
+		         price_decimals(up), up);
+	else if (up > 0 && detail == D_LIMITS)
+		snprintf(limits, sizeof limits, " %.*f-%.*f", price_decimals(down),
+		         down, price_decimals(up), up);
 	if (c->above > 0)
 		n = snprintf(out, size, "%s%.10g%s", above, c->above,
 		             on_above.argv[0] ? custom : "");
@@ -2208,17 +2397,17 @@ static const char *fmt_alerts(char *out, size_t size, const struct coin *c,
 		n += snprintf(out + n, size - (size_t)n, "%s%s%.10g%s", n ? " " : "",
 		              below, c->below, on_below.argv[0] ? custom : "");
 	if (c->move > 0)
-		snprintf(out + n, size - (size_t)n, "%s%s%.4g%%/%s%s", n ? " " : "",
-		         move, c->move, fmt_span(span, sizeof span, c->move_span),
-		         on_move.argv[0] ? custom : "");
+		snprintf(out + n, size - (size_t)n, "%s%s%.4g%%%s%s", n ? " " : "",
+		         move, c->move, limits, on_move.argv[0] ? custom : "");
 	return out;
 }
 
 /* As shown in the list, e.g. ">=0.035* <=0.025*" with real symbols. */
-static const char *short_alerts(char *out, size_t size, const struct coin *c)
+static const char *short_alerts(char *out, size_t size, const struct coin *c,
+                                enum detail detail)
 {
 	return fmt_alerts(out, size, c, unicode ? "≥" : ">",
-	                  unicode ? "≤" : "<", unicode ? "±" : "", "*");
+	                  unicode ? "≤" : "<", unicode ? "±" : "", "*", detail);
 }
 
 static void draw_header(const struct coin *c)
@@ -2293,9 +2482,12 @@ static void draw_header(const struct coin *c)
 		}
 	}
 	if (has_alert(c)) {
-		char tmp[120];
-		fmt_alerts(tmp, sizeof tmp, c, " above ", " below ", " move ",
-		           " (custom)");
+		char tmp[200];
+		enum detail d = D_BASE + 1;
+		do
+			fmt_alerts(tmp, sizeof tmp, c, " above ", " below ", " move ",
+			           " (custom)", --d);
+		while (d > D_NONE && text_width(tmp) + 6 > cols);
 		/* Share the row with the holding when there is room. */
 		if (c->hold > 0 && col + 9 + text_width(tmp) <= cols) {
 			put(NULL, "  ");
@@ -2347,7 +2539,8 @@ static void draw_list(int last)
 {
 	int i, y, first, fit, height, spark, w, left;
 	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
-	int alert_w = 0, profit_w = 0;
+	int alert_w = 0, limits_w = 0, profit_w = 0;
+	enum detail detail = D_NONE;
 	int held = 0, missing = 0;
 	double total = 0, gain = 0;
 	double cost = 0, worth = 0; /* only coins with a purchase price */
@@ -2363,7 +2556,8 @@ static void draw_list(int last)
 		const struct coin *c = &coins[i];
 		snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
 		WIDEN(pair_w, tmp);
-		WIDEN(alert_w, short_alerts(tmp, sizeof tmp, c));
+		WIDEN(alert_w, short_alerts(tmp, sizeof tmp, c, D_NONE));
+		WIDEN(limits_w, short_alerts(tmp, sizeof tmp, c, D_LIMITS));
 		held += c->hold > 0;
 		if (!c->updated) {
 			missing += c->hold > 0;
@@ -2402,6 +2596,7 @@ static void draw_list(int last)
 	if (alert_w) {
 		WIDEN(alert_w, "ALERTS");
 		alert_w += 2;
+		limits_w += 2;
 	}
 #undef WIDEN
 
@@ -2413,6 +2608,10 @@ static void draw_list(int last)
 	if (profit_w > left)
 		profit_w = 0;
 	left -= profit_w;
+	if (limits_w > alert_w && limits_w + gain_w + 20 <= left) {
+		alert_w = limits_w; /* there is room for the sparkline as well */
+		detail = D_LIMITS;
+	}
 	if (alert_w > left)
 		alert_w = 0;
 	left -= alert_w;
@@ -2493,7 +2692,7 @@ static void draw_list(int last)
 					putf(gain_color(g), "%*s", gain_w, !own ? "" :
 					     fmt_gain(tmp, sizeof tmp, g));
 				if (alert_w) {
-					short_alerts(tmp, sizeof tmp, c);
+					short_alerts(tmp, sizeof tmp, c, detail);
 					pad_to(col + alert_w - text_width(tmp));
 					put(NULL, tmp);
 				}
@@ -2569,18 +2768,25 @@ static void draw_footer(const struct coin *c)
 	}
 	if (command_error[0])
 		putf(WARN, "%s  ", command_error);
+	if (notice[0]) {
+		put(NULL, notice);
+		end_row();
+		return;
+	}
 	if (*error)
 		putf(WARN, "%s%s", error,
 		     view == V_CHART && c->next == NEVER ? ""
 		                                         : " - retrying, r = now");
 	else if (view == V_LIST)
-		putf(DIM, "%s select  enter chart  r refresh  t theme  q quit%s",
+		putf(DIM, "%s select  enter chart  r refresh  t theme  q quit%s%s",
 		     unicode ? "↑/↓" : "up/down",
+		     c->move > 0 ? "  b set base" : "",
 		     custom && alerts_shown ? "  * custom alert" : "");
 	else
-		putf(DIM, "%s range  c candles  v volume  %sr refresh  q quit",
+		putf(DIM, "%s range  c candles  v volume  %sr refresh  q quit%s",
 		     unicode ? "1-7 ←/→" : "1-7",
-		     ncoins > 1 ? "tab coin  esc list  " : "");
+		     ncoins > 1 ? "tab coin  esc list  " : "",
+		     c->move > 0 ? "  b set base" : "");
 	end_row();
 }
 
@@ -2710,12 +2916,12 @@ static void read_keys(void)
 			quit = 1;
 		return;
 	}
-	if (alert_text[0]) { /* any key acknowledges the alert */
+	if (alert_text[0] || command_error[0]) { /* any key acknowledges it */
 		alert_text[0] = command_error[0] = 0;
 		dirty = 1;
 	}
-	if (theme_changed) {
-		theme_changed = 0;
+	if (theme_changed || notice[0]) {
+		theme_changed = notice[0] = 0;
 		dirty = 1;
 	}
 	for (i = 0; i < n; i++) {
@@ -2751,6 +2957,8 @@ static void read_keys(void)
 		} else if (ch == 't' && use_color) {
 			theme = themes + (theme - themes + 1) % NTHEMES;
 			theme_changed = dirty = 1;
+		} else if (ch == 'b') {
+			set_base(&coins[cur]);
 		} else if (ch == 'r') {
 			retry_now();
 		} else if (ch == 26) {
@@ -2818,7 +3026,7 @@ static void usage(FILE *f)
 	      "Coin options, for the coin before them (or else the next one):\n"
 	      "  -a, --above PRICE     alert when the price rises to PRICE\n"
 	      "  -b, --below PRICE     alert when the price falls to PRICE\n"
-	      "  -m, --move PCT/TIME   alert when it moves this much, such as 5%/1h\n"
+	      "  -m, --move PERCENT    alert at each move of this size, such as 5%\n"
 	      "\n"
 	      "Options:\n"
 	      "  -r, --range RANGE     1h, 24h, 7d, 30d, 90d, 1y or all (default 24h)\n"
@@ -2840,6 +3048,7 @@ static void usage(FILE *f)
 	      "\n"
 	      "Keys: up/down or tab = coin, enter = chart, esc = list,\n"
 	      "      1-7 or left/right = range, c = candles, v = volume,\n"
+	      "      b = make the price now the base of the move alert,\n"
 	      "      r = refresh, t = next theme, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dctick/config (see README)\n",
@@ -2908,24 +3117,16 @@ static struct coin *add_coin(const char *s)
 	return c;
 }
 
-/* PERCENT/TIME, such as 5%/1h or 2.5/30m */
 static void parse_move(struct coin *c, const char *s)
 {
 	char *end;
-	long n;
 
 	c->move = strtod(s, &end);
 	end += *end == '%';
-	if (!(c->move >= 0.1 && c->move <= 100) || *end != '/')
-		die("expected a move of 0.1-100 percent, such as 5%/1h", s);
-	n = strtol(end + 1, &end, 10);
-	if (n < 1 || n > 1440 || (*end != 'm' && *end != 'h') || end[1])
-		n = 0;
-	else if (*end == 'h')
-		n *= 60;
-	if (n < 5 || n > 1440)
-		die("the time of a move must be 5m-24h, such as 5%/1h", s);
-	c->move_span = (int)n * 60;
+	if (*end == '/')
+		die("a move has no time any more, write it like 5%", s);
+	if (!(c->move >= 0.1 && c->move <= 100) || *end)
+		die("expected a move of 0.1-100 percent, such as 5%", s);
 }
 
 /* Settings of one coin. Returns 0 if the name is unknown. */
@@ -2937,6 +3138,8 @@ static int coin_option(struct coin *c, const char *name, const char *value)
 		c->below = parse_number(value);
 	else if (!strcmp(name, "move"))
 		parse_move(c, value);
+	else if (!strcmp(name, "base"))
+		c->base_given = parse_number(value);
 	else if (!strcmp(name, "hold"))
 		c->hold = parse_number(value);
 	else if (!strcmp(name, "avg"))
@@ -2956,7 +3159,8 @@ static void inherit_options(struct coin *c, const struct coin *from, int prices)
 		c->hold = from->hold;
 	if (c->move <= 0) {
 		c->move = from->move;
-		c->move_span = from->move_span;
+		c->own_move = from->own_move;
+		c->base_given = prices ? from->base_given : 0;
 	}
 	if (!prices)
 		return;
@@ -3173,7 +3377,10 @@ static void parse_args(int argc, char **argv)
 				has_early |= !ncoins;
 				struct coin *c = ncoins ? &coins[ncoins - 1] : &early;
 				coin_option(c, valued[k].name, argv[i]);
-				c->own_limits = 1;
+				if (valued[k].key == 'm')
+					c->own_move = 1;
+				else
+					c->own_limits = 1;
 			}
 		} else if (only_coins || a[0] != '-') {
 			coin = a;
@@ -3233,6 +3440,8 @@ static void parse_args(int argc, char **argv)
 			die("the upper limit must be above the lower one", c->arg);
 		if (c->avg > 0 && c->hold <= 0)
 			die("avg needs hold", c->arg);
+		if (c->base_given > 0 && c->move <= 0)
+			die("base needs move", c->arg);
 	}
 	view = ncoins > 1 ? V_LIST : V_CHART;
 	if (!watch)
