@@ -67,10 +67,16 @@ dctick --json night btc           # the same values and more for scripts
 | `1`-`7`, `←` `→` | change the chart range |
 | `c` | switch between line and candles |
 | `v` | show or hide volume |
+| `h` | [past alerts](#past-alerts) |
+| `p` | [value of all holdings](#portfolio) over time |
+| `s` | sort by change, value or name |
+| `+`, `-` | [add a coin](#adding-coins), remove the selected one |
 | `t` | next color theme |
+| `u`, `l` | set or remove the upper and lower [limit](#alerts) of the coin |
 | `m` | set or remove the [move alert](#move-alerts) of the coin |
 | `b` | count its move alert from the current price |
 | `r` | refresh now |
+| `?` | show the keys |
 | `q`, `Ctrl-C` | quit |
 
 ### Candles and volume
@@ -121,15 +127,34 @@ and USD prices are added together as if they were equal. Amounts given on the
 command line are visible to other users of the machine and stay in your shell
 history; the configuration file avoids both.
 
+### Portfolio
+
+![Thirty day chart of the value of three holdings](screenshots/portfolio.png)
+
+Press `p` to see the value of all your holdings as one chart, with the share of each
+coin. The chart shows what the amounts you own **now** were worth at past prices;
+dctick does not know when you bought them. It starts where every coin has a price,
+so one young coin makes it shorter. If all coins have an average price, the total
+paid is drawn as a line.
+
+### Adding coins
+
+Press `+` and type a ticker to add a coin, or `sol:5@150` if you own 5 bought at 150
+on average. `-` removes the selected coin. The configuration file is not changed: what
+you add or remove is kept in `~/.local/state/dctick/coins`. Coins that were given on
+the command line change only until you quit.
+
 ### Alerts
 
 `--above` and `--below` apply to the coin before them, so each coin can have its
-own limits: `dctick btc -b 40000 night -a 0.035`. When a limit is reached, the
-terminal bell rings once, the price is highlighted, and a message stays at the
-bottom for 30 seconds or until you press a key. If your command failed, that is
-shown until you press a key. The alert is armed again once the price has moved 0.5 %
-back. Only the price at each refresh is checked, so a spike between two
-refreshes can go unnoticed. Alerts work only while dctick is running; see
+own limits: `dctick btc -b 40000 night -a 0.035`. In dctick, set them with `u` and
+`l`; `0` turns one off.
+
+When a limit is reached, the terminal bell rings once, the price is highlighted, and
+a message stays at the bottom for 30 seconds or until you press a key. If your command
+failed, that is shown until you press a key. The alert is armed again once the price
+has moved 0.5 % back. Only the price at each refresh is checked, so a spike between
+two refreshes can go unnoticed. Alerts work only while dctick is running; see
 [Alerts in the background](#alerts-in-the-background) for a way to keep it so.
 
 The limits are shown above the chart and in the watchlist. The chart also has a
@@ -165,11 +190,32 @@ direction:
 
 Move alerts are kept in `~/.local/state/dctick` (or `$XDG_STATE_HOME/dctick`), so a
 move that happens while dctick is not running is noticed at the next start. The
-configuration file is never changed. What you set with `m` and `b` stays in force
-until you change `move` or `base` of that coin in the file.
+configuration file is never changed. What you set with `m`, `b`, `u` and `l` stays in
+force until you change the same setting of that coin in the file.
 
 With `--move 5%` on the command line the base is the price at the start, and
 nothing is saved.
+
+#### Past alerts
+
+Press `h` to see past alerts, the newest first. About a thousand are kept in
+`~/.local/state/dctick/alerts`, also those that fired while only `dctick --watch` was
+running.
+
+#### Quiet hours
+
+With this in the configuration file no command is run between 23 and 7, and the
+terminal does not beep:
+
+```
+quiet = 23-07
+on_summary = ntfy publish mytopic "%count% alerts: %summary%"
+```
+
+The alerts are still shown and kept. When the quiet hours end, `on_summary` is run once
+if there were any, with a summary such as `NIGHT 3 alerts, 0.04020 to 0.04190 USDT
+(+4.2%); BTC below 45000 at 44980.00 USDT`. Minutes work too: `22:30-7:15`. The times
+are in the time zone of the machine.
 
 #### Running your own command
 
@@ -218,9 +264,9 @@ journalctl --user -u dctick       # what has happened
 ```
 
 The service reads the configuration file when it starts, so restart it after a
-change: `systemctl --user restart dctick`. Move alerts that you set with `m` need no
-restart, as long as the coin is listed in the file. The service may not have the same
-`PATH` as your shell; if your command is not found, give its full path.
+change: `systemctl --user restart dctick`. Alerts and coins that you change in dctick
+itself need no restart. The service may not have the same `PATH` as your shell; if
+your command is not found, give its full path.
 
 If you open dctick while the service runs, alerts from the configuration file
 still show on the screen, but only the service runs the command, so you get one
@@ -287,6 +333,8 @@ currency = eur
 range = 7d
 interval = 10
 theme = nord
+sort = value
+quiet = 23-07
 candles = yes
 volume = yes
 ```

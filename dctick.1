@@ -138,6 +138,12 @@ Switch between a line and candles.
 .B v
 Show or hide volume.
 .TP
+.BR u ", " l
+Set the upper or the lower limit of the coin: type the price and press
+.BR Enter .
+.B 0
+turns it off.
+.TP
 .B m
 Set the move alert of the coin: type the percentage and press
 .BR Enter .
@@ -147,11 +153,33 @@ turns it off.
 .B b
 Count the move alert from the current price.
 .TP
+.B h
+Show past alerts, the newest first.
+.TP
+.B p
+Show the value of all holdings as a chart: what the amounts owned now were worth
+at past prices.
+.TP
+.B s
+Sort by change, value or name.
+.TP
+.B +
+Add a coin, such as
+.B sol
+or
+.BR sol:5@150 .
+.TP
+.B \-
+Remove the selected coin.
+.TP
 .B t
 Next color theme.
 .TP
 .B r
 Refresh now.
+.TP
+.B ?
+Show the keys.
 .TP
 .BR q ", " Ctrl\-C
 Quit.
@@ -170,9 +198,8 @@ A move alert fires when the price has moved a percentage up or down from a base
 price, however long that takes.
 The price then becomes the new base, so the next alert takes a further move of
 the same size in either direction.
-Alerts set with
-.B m
-or in the configuration file are saved, so a move that happens while
+Alerts set with a key or in the configuration file are saved, so a move that
+happens while
 .B dctick
 is not running is noticed at the next start.
 .SS Alerts in the background
@@ -180,12 +207,9 @@ is not running is noticed at the next start.
 needs no terminal.
 It follows the coins that have an alert, writes a line to its output when one
 fires, runs the commands and keeps trying when the network is down.
-It notices move alerts that are set with
-.B m
-in another
-.B dctick
-at once, if the coin is listed in the configuration file.
-Other changes to the configuration need a restart.
+It notices at once when alerts or coins are changed with the keys of another
+.BR dctick .
+Changes to the configuration file need a restart.
 .PP
 While it runs, the live view still shows the alerts of the configuration file,
 but each command is run only once.
@@ -228,7 +252,11 @@ Configuration file, see
 It is never written.
 .TP
 .I \(ti/.local/state/dctick/
-Move alerts, one file for each coin and currency.
+What was set with the keys: alerts in one file for each coin and currency, and
+added and removed coins in
+.IR coins .
+Past alerts are in
+.IR alerts .
 .SH EXAMPLES
 .TP
 .B dctick night

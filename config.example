@@ -14,10 +14,10 @@ coin = eth
 #   avg    average price you paid for one; shows your profit or loss
 #   above  alert when the price rises to this
 #   below  alert when the price falls to this
-#   move   alert each time the price has moved this much up or down; can also
-#          be set with the m key in dctick
+#   move   alert each time the price has moved this much up or down
 #   base   price to count the first move from; without it, the first one seen
-# Prices are in the currency chosen below. Use a point for decimals.
+# Prices are in the currency chosen below. Use a point for decimals. The alerts can
+# also be set with the keys u, l and m in dctick, and coins added with +.
 #coin = night hold=5000 avg=0.042 above=0.035 below=0.025
 #coin = btc hold=0.05 avg=39500
 #coin = eth move=5%
@@ -31,6 +31,11 @@ coin = eth
 #on_below = ntfy publish mytopic "%coin% fell below %limit% and is now %price%"
 #on_move = ntfy publish mytopic "%coin% moved %move% from %base% to %price%"
 
+# Run no commands during these hours, and then this one if there were alerts.
+# Available: %count% %summary%
+#quiet = 23-07
+#on_summary = ntfy publish mytopic "%count% alerts: %summary%"
+
 # Quote currency: usd, eur, ...
 currency = usd
 
@@ -43,6 +48,9 @@ interval = 5
 # Colors: default, light, colorblind, dracula, nord, gruvbox, solarized, green
 # or mono. Press t in dctick to try them out.
 theme = default
+
+# Order of the list: config (as above), change, value or name
+sort = config
 
 # Draw candles instead of a line: yes or no
 candles = no
