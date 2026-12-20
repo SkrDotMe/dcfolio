@@ -31,7 +31,7 @@ dctick night --candles --volume   # candles with volume bars
 dctick night:5000 btc:0.05        # include the value of your holdings
 dctick night:5000@0.042           # and your profit, bought at 0.042 on average
 dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
-dctick night -m 5%/1h             # alert at a 5 % move within an hour
+dctick night -m 5%                # alert at each 5 % move up or down
 dctick --watch                    # only watch the alerts, no display
 dctick -1 btc                     # print once and exit, handy in scripts
 dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
@@ -45,7 +45,7 @@ dctick --json night btc           # the same values and more for scripts
 | `-i`, `--interval SEC` | refresh interval, 1-3600 seconds (default 5) |
 | `-a`, `--above PRICE` | alert when the coin rises to this price |
 | `-b`, `--below PRICE` | alert when the coin falls to this price |
-| `-m`, `--move PCT/TIME` | alert when the coin moves this much within this time |
+| `-m`, `--move PERCENT` | alert each time the coin has moved this much, see [Move alerts](#move-alerts) |
 | `-t`, `--theme NAME` | color theme, see [Themes](#themes) |
 | `--candles` | draw candles instead of a line |
 | `--volume` | draw volume bars below the chart |
@@ -64,6 +64,7 @@ dctick --json night btc           # the same values and more for scripts
 | `c` | switch between line and candles |
 | `v` | show or hide volume |
 | `t` | next color theme |
+| `b` | make the current price the base of the [move alert](#move-alerts) |
 | `r` | refresh now |
 | `q`, `Ctrl-C` | quit |
 
@@ -125,17 +126,42 @@ bottom until you press a key. The alert is armed again once the price has moved
 refreshes can go unnoticed. Alerts work only while dctick is running; see
 [Alerts in the background](#alerts-in-the-background) for a way to keep it so.
 
-`--move 5%/1h` (or `move=5%/1h` in the configuration file) alerts when the price
-is at least 5 % above the lowest or below the highest price of the last hour. The
-time can be from `5m` to `24h`. It counts from the start of dctick, and after an
-alert it starts over, so the next one takes a further 5 %.
-
 The limits are shown above the chart and in the watchlist. The chart also has a
-line at each limit, and at your average price, unless it is far from the prices
-shown: `≥` marks the upper limit, `≤` the lower one and `@` the average.
+line at each limit, at your average price and at the base price of a move alert,
+unless it is far from the prices shown: `≥` marks an upper limit, `≤` a lower one,
+`@` the average and `=` the base price.
 
 Limits that also run a command of yours (see below) are marked `(custom)`, or `*`
 in the watchlist.
+
+#### Move alerts
+
+A move alert fires when the price has moved a given percentage up or down from a
+base price, however long that takes. Set it in the configuration file:
+
+```
+coin = night move=5%
+coin = eth move=10% base=1500
+```
+
+The base price is the first price dctick sees, or the one given with `base`. Press
+`b` to make the current price of the selected coin the new base. When an alert
+fires, its price becomes the base, so the next alert takes a further move in either
+direction:
+
+| Price | Alert | Next alerts at |
+|---|---|---|
+| 0.0340 | base price | 0.0323 and 0.0357 |
+| 0.0357 | +5 % | 0.0339 and 0.0375 |
+| 0.0375 | +5 % | 0.0356 and 0.0394 |
+
+The base price is kept in `~/.local/state/dctick` (or `$XDG_STATE_HOME/dctick`), so
+a move that happens while dctick is not running is noticed at the next start. A
+`base` in the configuration file is applied once; after that `b` and the alerts
+change it until you write another price there.
+
+With `--move 5%` on the command line the base is the price at the start, and
+nothing is saved.
 
 #### Running your own command
 
@@ -145,7 +171,7 @@ example to send a push message with [ntfy](https://ntfy.sh):
 ```
 on_above = ntfy publish mytopic "%coin% rose above %limit% and is now %price%"
 on_below = ntfy publish mytopic "%coin% fell below %limit% and is now %price%"
-on_move = ntfy publish mytopic "%coin% moved %move% in %window% to %price%"
+on_move = ntfy publish mytopic "%coin% moved %move% from %base% to %price%"
 ```
 
 | Placeholder | Example |
@@ -157,7 +183,7 @@ on_move = ntfy publish mytopic "%coin% moved %move% in %window% to %price%"
 | `%change%` | `+4.2%`, the change in 24 hours |
 | `%time%` | `20:19:07` |
 | `%move%` | `+5.31%`, only in `on_move` |
-| `%window%` | `1h`, only in `on_move` |
+| `%base%` | `0.03400`, the price it moved from, only in `on_move` |
 
 Quotes group words as in a shell, but no shell is involved, so aliases, `~`,
 pipes and variables do not work; put those in a script and run that. The command
@@ -189,7 +215,8 @@ shell; if your command is not found, give its full path.
 
 If you open dctick while the service runs, alerts from the configuration file
 still show on the screen, but only the service runs the command, so you get one
-message and not two. Alerts given on the command line run it as usual.
+message and not two. A move alert is the exception: whichever notices the move
+first runs the command. Alerts given on the command line run it as usual.
 
 ### Status bars
 
@@ -245,7 +272,7 @@ A configuration in use might look like this:
 # one line per coin, with optional holdings, average price and alert limits
 coin = night hold=5000 avg=0.042 above=0.035 below=0.030
 coin = btc hold=0.05 avg=39500
-coin = eth move=5%/1h
+coin = eth move=5%
 
 currency = eur
 range = 7d
@@ -256,9 +283,9 @@ volume = yes
 ```
 
 Command line options override the file. Coins on the command line replace the
-listed ones, but keep the settings given for them in the file. Average prices and
-alert limits are in the currency of the file, so they are ignored if you choose
-another one with `--currency`.
+listed ones, but keep the settings given for them in the file. Average and
+base prices and alert limits are in the currency of the file, so they are ignored
+if you choose another one with `--currency`.
 
 ## Data sources
 
