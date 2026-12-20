@@ -64,7 +64,8 @@ dctick --json night btc           # the same values and more for scripts
 | `c` | switch between line and candles |
 | `v` | show or hide volume |
 | `t` | next color theme |
-| `b` | make the current price the base of the [move alert](#move-alerts) |
+| `m` | set or remove the [move alert](#move-alerts) of the coin |
+| `b` | count its move alert from the current price |
 | `r` | refresh now |
 | `q`, `Ctrl-C` | quit |
 
@@ -137,15 +138,17 @@ in the watchlist.
 #### Move alerts
 
 A move alert fires when the price has moved a given percentage up or down from a
-base price, however long that takes. Set it in the configuration file:
+base price, however long that takes. Press `m` to set one for the selected coin:
+type the percentage and press `Enter`, or `0` to turn it off. It can also be set in
+the configuration file:
 
 ```
 coin = night move=5%
 coin = eth move=10% base=1500
 ```
 
-The base price is the first price dctick sees, or the one given with `base`. Press
-`b` to make the current price of the selected coin the new base. When an alert
+The base price is the price when the alert is set, or the one given with `base`.
+Press `b` to make the current price of the selected coin the new base. When an alert
 fires, its price becomes the base, so the next alert takes a further move in either
 direction:
 
@@ -155,10 +158,10 @@ direction:
 | 0.0357 | +5 % | 0.0339 and 0.0375 |
 | 0.0375 | +5 % | 0.0356 and 0.0394 |
 
-The base price is kept in `~/.local/state/dctick` (or `$XDG_STATE_HOME/dctick`), so
-a move that happens while dctick is not running is noticed at the next start. A
-`base` in the configuration file is applied once; after that `b` and the alerts
-change it until you write another price there.
+Move alerts are kept in `~/.local/state/dctick` (or `$XDG_STATE_HOME/dctick`), so a
+move that happens while dctick is not running is noticed at the next start. The
+configuration file is never changed. What you set with `m` and `b` stays in force
+until you change `move` or `base` of that coin in the file.
 
 With `--move 5%` on the command line the base is the price at the start, and
 nothing is saved.
@@ -210,8 +213,9 @@ journalctl --user -u dctick       # what has happened
 ```
 
 The service reads the configuration file when it starts, so restart it after a
-change: `systemctl --user restart dctick`. It may not have the same `PATH` as your
-shell; if your command is not found, give its full path.
+change: `systemctl --user restart dctick`. Move alerts that you set with `m` need no
+restart, as long as the coin is listed in the file. The service may not have the same
+`PATH` as your shell; if your command is not found, give its full path.
 
 If you open dctick while the service runs, alerts from the configuration file
 still show on the screen, but only the service runs the command, so you get one
