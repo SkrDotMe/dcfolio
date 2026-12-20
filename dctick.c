@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.10.1"
+#define VERSION       "1.11.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -124,7 +124,8 @@ enum result { OK, E_FAIL, E_NOTFOUND };
 
 static struct coin coins[MAX_COINS];
 static int ncoins, cur, range_sel = R_24H;
-static enum view { V_CHART, V_LIST, V_TOTAL, V_ALERTS, V_HELP, V_NONE } view;
+static enum view { V_CHART, V_LIST, V_TOTAL, V_ALERTS, V_HELP, V_REPORT,
+                   V_NONE } view;
 static enum view back_to; /* the view before the last three */
 static int interval_ms = 5000;
 static char currency[12] = "USD";
@@ -1938,7 +1939,8 @@ static void settle(struct coin *c, enum result r)
 /* Coins that are on screen or have an alert are kept up to date. */
 static int wanted(const struct coin *c)
 {
-	return view == V_LIST || (view == V_CHART && c == &coins[cur]) ||
+	return view == V_LIST || view == V_REPORT ||
+	       (view == V_CHART && c == &coins[cur]) ||
 	       (view == V_TOTAL && c->hold > 0) || has_alert(c) || c->fresh;
 }
 
@@ -1981,7 +1983,7 @@ static int needed_history(const struct coin *c)
 	if (!line_mode) {
 		if (view == V_LIST && history_due(c, R_24H))
 			return R_24H;
-		if (((view == V_CHART && c == &coins[cur]) ||
+		if (((view == V_CHART && c == &coins[cur]) || view == V_REPORT ||
 		     (view == V_TOTAL && c->hold > 0)) && history_due(c, range_sel))
 			return range_sel;
 	}
@@ -3383,6 +3385,25 @@ static void draw_total(int last)
 	show_volume = had_volume;
 }
 
+static void put_entry(const struct entry *e)
+{
+	const time_t t = (time_t)e->t;
+	char stamp[32];
+	struct tm tm;
+
+	if (!localtime_r(&t, &tm))
+		return;
+	strftime(stamp, sizeof stamp, "%d %b %H:%M:%S", &tm);
+	begin_row();
+	putf(DIM, " %s  ", stamp);
+	putf(TITLE, "%-8s", e->sym);
+	putf(*e->what == '-' || *e->what == 'b' ? DOWN : UP, " %-24s", e->what);
+	putf(NULL, " %.*f %s", price_decimals(e->price), e->price, e->quote);
+	if (e->quiet)
+		put(DIM, "  quiet hours");
+	end_row();
+}
+
 /* Past alerts, the newest first. */
 static void draw_alerts(int last)
 {
@@ -3408,26 +3429,298 @@ static void draw_alerts(int last)
 	p = history + strlen(history);
 	while (p > history && row < last) {
 		const char *const end = p;
-		char stamp[32];
-		struct tm tm;
-		time_t t;
 
 		for (p--; p > history && p[-1] != '\n'; p--)
 			;
 		if (end[-1] != '\n' || !parse_entry(p, &e) || skip-- > 0)
 			continue;
-		t = (time_t)e.t;
-		if (!localtime_r(&t, &tm))
+		put_entry(&e);
+	}
+}
+
+/* ------------------------------------------------------------------ report */
+
+/* Seconds in the range, 0 = all there is. */
+static int64_t range_seconds(int r)
+{
+	return r == R_ALL ? 0 : (int64_t)ranges[r].step * ranges[r].limit;
+}
+
+/* Percent since the start of the range; NaN = not known yet. */
+static double period_change(const struct coin *c, int r)
+{
+	const struct series *s = &c->s[r];
+	if (!c->updated)
+		return __builtin_nan("");
+	if (r == R_24H && !__builtin_isnan(c->change))
+		return c->change; /* the same as in the list */
+	if (!s->n || s->v[0].o <= 0)
+		return __builtin_nan("");
+	return (c->price / (double)s->v[0].o - 1) * 100;
+}
+
+static double period_volume(const struct coin *c, int r)
+{
+	const struct series *s = &c->s[r];
+	double sum = 0;
+	int i;
+	if (!has_volume(c))
+		return 0;
+	if (r == R_24H && c->volume > 0)
+		return c->volume;
+	for (i = 0; i < s->n; i++)
+		sum += (double)s->v[i].v;
+	return sum;
+}
+
+/* How much the value of the holding has changed in the range. */
+static double period_gain(const struct coin *c, int r)
+{
+	const double value = c->hold * c->price, pct = period_change(c, r);
+	return pct > -100 ? value - value / (1 + pct / 100) : __builtin_nan("");
+}
+
+static const char *period_name(int r)
+{
+	static const char *const names[NRANGES] = {
+		"the last hour", "the last 24 hours", "the last 7 days",
+		"the last 30 days", "the last 90 days", "the last year",
+		"all the history there is",
+	};
+	return names[r];
+}
+
+static void draw_report_total(void)
+{
+	const struct series *s = &total.s[range_sel];
+	const char *quote = NULL;
+	double gain = 0, value = 0, hi, lo;
+	int i, known = 1;
+	char tmp[80];
+
+	for (i = 0; i < ncoins; i++) {
+		const struct coin *c = &coins[i];
+		if (c->hold <= 0)
 			continue;
-		strftime(stamp, sizeof stamp, "%d %b %H:%M:%S", &tm);
+		quote = !quote || !strcmp(quote, quote_name(c)) ? quote_name(c)
+		                                                : currency;
+		known &= !__builtin_isnan(period_gain(c, range_sel));
+		if (c->updated) {
+			value += c->hold * c->price;
+			gain += period_gain(c, range_sel);
+		}
+	}
+	begin_row();
+	put(TITLE, " Portfolio");
+	putf(BOLD, "  %s", fmt_value(tmp, sizeof tmp, value));
+	putf(NULL, " %s", quote ? quote : currency);
+	if (known && value - gain > 0) {
+		put(NULL, "  ");
+		put_change(gain / (value - gain) * 100);
+		put(NULL, "  ");
+		put(gain_color(gain), fmt_gain(tmp, sizeof tmp, gain));
+		put(DIM, "  from ");
+		put(NULL, fmt_value(tmp, sizeof tmp, value - gain));
+	} else {
+		put(DIM, "  waiting for prices");
+	}
+	build_total();
+	if (known && s->n && !no_history[0] && col + 40 <= cols) {
+		hi = lo = total.price;
+		for (i = 0; i < s->n; i++) {
+			if (s->v[i].c > hi)
+				hi = s->v[i].c;
+			if (s->v[i].c < lo)
+				lo = s->v[i].c;
+		}
+		put(DIM, "  High ");
+		put(NULL, fmt_value(tmp, sizeof tmp, hi));
+		put(DIM, "  Low ");
+		put(NULL, fmt_value(tmp, sizeof tmp, lo));
+	}
+	end_row();
+}
+
+/* Alerts in the range, the newest first; returns how many there were. */
+static int count_alerts(int64_t since)
+{
+	const char *p;
+	struct entry e;
+	int n = 0;
+	for (p = history; *p; p = strchr(p, '\n') + 1) {
+		if (!strchr(p, '\n'))
+			break;
+		n += parse_entry(p, &e) && e.t >= since;
+	}
+	return n;
+}
+
+static void draw_report(int last)
+{
+	int sorted[MAX_COINS], i, k, n = 0, held = 0, alerts;
+	int pair_w = 4, price_w = 3, from_w = 4, hi_w = 4, lo_w = 4, vol_w = 0;
+	int gain_w = 0, chg_w = 6, left;
+	const int64_t span = range_seconds(range_sel);
+	const int64_t since = span ? (int64_t)time(NULL) - span : 0;
+	char tmp[80];
+	const char *p;
+#define WIDEN(var, text) do { \
+		int n_ = text_width(text); \
+		if (n_ > var) \
+			var = n_; \
+	} while (0)
+
+	/* The best first; those without a change yet at the end. */
+	for (i = 0; i < ncoins; i++) {
+		const double pct = period_change(&coins[order[i]], range_sel);
+		for (k = n; k > 0; k--) {
+			const double other = period_change(&coins[sorted[k - 1]],
+			                                   range_sel);
+			if (__builtin_isnan(pct) ||
+			    (!__builtin_isnan(other) && other >= pct))
+				break;
+			sorted[k] = sorted[k - 1];
+		}
+		sorted[k] = order[i];
+		n++;
+	}
+	for (i = 0; i < ncoins; i++) {
+		const struct coin *c = &coins[i];
+		const int dec = price_decimals(c->price);
+		double hi, lo, pct = period_change(c, range_sel);
+		snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
+		WIDEN(pair_w, tmp);
+		if (!c->updated)
+			continue;
+		WIDEN(price_w, fmt_price(tmp, sizeof tmp, c->price, dec));
+		if (change_width(pct) > chg_w)
+			chg_w = change_width(pct);
+		if (!__builtin_isnan(pct))
+			WIDEN(from_w, fmt_price(tmp, sizeof tmp,
+			                        c->price / (1 + pct / 100), dec));
+		high_low(c, &c->s[range_sel], &hi, &lo);
+		WIDEN(hi_w, fmt_price(tmp, sizeof tmp, hi, dec));
+		WIDEN(lo_w, fmt_price(tmp, sizeof tmp, lo, dec));
+		if (period_volume(c, range_sel) > 0)
+			vol_w = 8;
+		if (c->hold > 0) {
+			held = 1;
+			WIDEN(gain_w, fmt_gain(tmp, sizeof tmp,
+			                       period_gain(c, range_sel)));
+		}
+	}
+#undef WIDEN
+	if (held && gain_w < 3)
+		gain_w = 3;
+	/* Drop the least important columns when they do not fit. */
+	left = cols - 1 - pair_w - 2 - chg_w - (price_w + 2);
+	gain_w = held && gain_w + 2 <= left ? gain_w + 2 : 0;
+	left -= gain_w;
+	hi_w = hi_w + 2 <= left ? hi_w + 2 : 0;
+	left -= hi_w;
+	lo_w = hi_w && lo_w + 2 <= left ? lo_w + 2 : 0;
+	left -= lo_w;
+	from_w = from_w + 2 <= left ? from_w + 2 : 0;
+	left -= from_w;
+	vol_w = vol_w && vol_w + 2 <= left ? vol_w + 2 : 0;
+
+	begin_row();
+	put(TITLE, " Report");
+	putf(DIM, "  %s", period_name(range_sel));
+	if (col + 11 <= cols) {
+		pad_to(cols - 9);
+		put(DIM, clock_text(time(NULL), tmp, sizeof tmp));
+	}
+	end_row();
+	if (row < last) {
 		begin_row();
-		putf(DIM, " %s  ", stamp);
-		putf(TITLE, "%-8s", e.sym);
-		putf(*e.what == '-' || *e.what == 'b' ? DOWN : UP, " %-24s", e.what);
-		putf(NULL, " %.*f %s", price_decimals(e.price), e.price, e.quote);
-		if (e.quiet)
-			put(DIM, "  quiet hours");
+		for (i = 0; i < NRANGES; i++)
+			putf(i == range_sel ? SELECTED : DIM, " %s ", ranges[i].name);
 		end_row();
+	}
+	if (held && row + 2 < last) {
+		begin_row();
+		end_row();
+		draw_report_total();
+	}
+	if (row + 2 < last) {
+		begin_row();
+		end_row();
+	}
+	if (row < last) {
+		begin_row();
+		putf(DIM, " %-*s  %*s  %*s", pair_w, "COIN", chg_w, "CHANGE",
+		     price_w, "NOW");
+		if (from_w)
+			putf(DIM, "%*s", from_w, "FROM");
+		if (hi_w)
+			putf(DIM, "%*s", hi_w, "HIGH");
+		if (lo_w)
+			putf(DIM, "%*s", lo_w, "LOW");
+		if (gain_w)
+			putf(DIM, "%*s", gain_w, "+/-");
+		if (vol_w)
+			putf(DIM, "%*s", vol_w, "VOLUME");
+		end_row();
+	}
+	for (i = 0; i < n && row < last; i++) {
+		const struct coin *c = &coins[sorted[i]];
+		const double pct = period_change(c, range_sel);
+		const int dec = price_decimals(c->price);
+		double hi, lo;
+
+		begin_row();
+		snprintf(tmp, sizeof tmp, "%s/%s", c->sym, quote_name(c));
+		putf(TITLE, " %-*s  ", pair_w, tmp);
+		if (!c->updated || (__builtin_isnan(pct) && !c->s[range_sel].fetched)) {
+			put(c->error[0] ? WARN : DIM, c->error[0] ? c->error : "...");
+			end_row();
+			continue;
+		}
+		pad_to(col + chg_w - change_width(pct));
+		put_change(pct);
+		putf(BOLD, "  %*s", price_w, fmt_price(tmp, sizeof tmp, c->price, dec));
+		high_low(c, &c->s[range_sel], &hi, &lo);
+		if (from_w)
+			putf(NULL, "%*s", from_w, __builtin_isnan(pct) ? "" :
+			     fmt_price(tmp, sizeof tmp, c->price / (1 + pct / 100), dec));
+		if (hi_w)
+			putf(NULL, "%*s", hi_w, fmt_price(tmp, sizeof tmp, hi, dec));
+		if (lo_w)
+			putf(NULL, "%*s", lo_w, fmt_price(tmp, sizeof tmp, lo, dec));
+		if (gain_w) {
+			const double g = period_gain(c, range_sel);
+			putf(gain_color(g), "%*s", gain_w, c->hold <= 0 ? "" :
+			     fmt_gain(tmp, sizeof tmp, g));
+		}
+		if (vol_w && period_volume(c, range_sel) > 0)
+			putf(NULL, "%*s", vol_w,
+			     fmt_big(tmp, sizeof tmp, period_volume(c, range_sel)));
+		end_row();
+	}
+
+	load_history();
+	alerts = count_alerts(since);
+	if (row + 2 > last)
+		return;
+	begin_row();
+	end_row();
+	begin_row();
+	put(TITLE, " Alerts");
+	if (alerts)
+		putf(DIM, "  %d in %s%s", alerts, period_name(range_sel),
+		     alerts > last - row - 1 ? ", h shows them all" : "");
+	else
+		putf(DIM, "  none in %s", period_name(range_sel));
+	end_row();
+	p = history + strlen(history);
+	while (p > history && row < last) {
+		const char *const end = p;
+		struct entry e;
+		for (p--; p > history && p[-1] != '\n'; p--)
+			;
+		if (end[-1] == '\n' && parse_entry(p, &e) && e.t >= since)
+			put_entry(&e);
 	}
 }
 
@@ -3443,6 +3736,7 @@ static void draw_help(int last)
 		{ "u l", "upper and lower limit: alert at this price" },
 		{ "h", "past alerts" },
 		{ "p", "value of all holdings" },
+		{ "d", "report: how the coins did over the range" },
 		{ "s", "sort the list by change, value or name" },
 		{ "+ -", "add a coin, remove the selected one" },
 		{ "t", "next color theme" },
@@ -3548,13 +3842,20 @@ static void draw_footer(const struct coin *c)
 			unicode ? "↑/↓ select" : "up/down select", "enter chart",
 			"q quit", "? keys", "m move alert",
 			c->move > 0 ? "b set base" : "", "u/l limits", "h alerts",
-			c->hold > 0 ? "p portfolio" : "", "s sort", "+/- coins",
+			c->hold > 0 ? "p portfolio" : "", "d report", "s sort",
+			"+/- coins",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
 	} else if (view == V_ALERTS || view == V_HELP) {
 		const char *const hints[] = {
 			"esc back", "q quit",
 			view == V_HELP ? "" : unicode ? "↑/↓ scroll" : "up/down scroll",
+		};
+		put_hints(hints, sizeof hints / sizeof *hints);
+	} else if (view == V_REPORT) {
+		const char *const hints[] = {
+			unicode ? "1-7 ←/→ range" : "1-7 range", "esc back", "q quit",
+			"? keys",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
 	} else if (view == V_TOTAL) {
@@ -3602,6 +3903,8 @@ static void render(void)
 		draw_alerts(last);
 	} else if (view == V_HELP) {
 		draw_help(last);
+	} else if (view == V_REPORT) {
+		draw_report(last);
 	} else {
 		draw_header(c);
 		if (row < rows)
@@ -3667,7 +3970,8 @@ static void tui_enter(void)
 
 static void select_range(int r)
 {
-	if ((view == V_CHART || view == V_TOTAL) && r >= 0 && r < NRANGES &&
+	if ((view == V_CHART || view == V_TOTAL || view == V_REPORT) && r >= 0 &&
+	    r < NRANGES &&
 	    r != range_sel) {
 		range_sel = r;
 		dirty = 1;
@@ -3681,7 +3985,8 @@ static void select_coin(int delta)
 		if (scrolled < 0)
 			scrolled = 0;
 		dirty = 1;
-	} else if (ncoins > 1 && view != V_TOTAL && view != V_HELP) {
+	} else if (ncoins > 1 && view != V_TOTAL && view != V_HELP &&
+	           view != V_REPORT) {
 		update_order();
 		cur = order[(shown_at(cur) + delta + ncoins) % ncoins];
 		dirty = 1;
@@ -3872,6 +4177,8 @@ static void read_keys(void)
 			open_view(V_ALERTS);
 		} else if (ch == '?') {
 			open_view(V_HELP);
+		} else if (ch == 'd') {
+			open_view(V_REPORT);
 		} else if (ch == 'p') {
 			if (any_holding())
 				open_view(V_TOTAL);
@@ -4008,8 +4315,9 @@ static void usage(FILE *f)
 	      "      1-7 or left/right = range, c = candles, v = volume,\n"
 	      "      m = set a move alert, b = count it from the price now,\n"
 	      "      u = upper limit, l = lower limit, h = past alerts,\n"
-	      "      p = portfolio, s = sort, + = add a coin, - = remove it,\n"
-	      "      r = refresh, t = next theme, ? = show the keys, q = quit\n"
+	      "      p = portfolio, d = report, s = sort, + = add a coin,\n"
+	      "      - = remove it, r = refresh, t = next theme,\n"
+	      "      ? = show the keys, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dctick/config (see man 5 dctick)\n",
 	      f);
