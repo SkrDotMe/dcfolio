@@ -35,6 +35,9 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#define DCKIT_IMPLEMENTATION
+#include "dckit.h"
+
 #define VERSION       "2.0.0"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
@@ -174,7 +177,7 @@ static enum { S_CONFIG, S_CHANGE, S_VALUE, S_NAME, NSORTS } sort_by;
 static const char *const sorts[NSORTS] = { "config", "change", "value", "name" };
 static int quiet_from = -1, quiet_to; /* minutes of the day, -1 = never */
 static int withheld; /* there may be alerts for the next summary */
-static int bell, theme_changed;
+static int bell, picking; /* a theme is being chosen */
 
 static volatile sig_atomic_t quit, resized = 1;
 static int dirty = 1, suspend_req;
@@ -2234,43 +2237,73 @@ static int64_t idle_time(void)
 /* ----------------------------------------------------------------- drawing */
 
 /*
- * SGR codes by role; NULL is plain text. Apart from the first one, themes use
- * the 256 color palette, which passes through SSH and tmux everywhere. The
- * background is always the terminal's own.
+ * SGR codes by role; NULL is plain text. The first theme uses the 16 standard
+ * colors, and mono none. The codes of the others are made from the themes that
+ * all dc programs share (dckit.h).
  */
-static const struct theme {
+struct theme {
 	const char *name;
 	const char *up, *down, *title, *dim, *warn, *average, *selected, *alert;
-} themes[] = {
-	{ "default", "32", "31", "1;36", "90", "33", "36", "7", "1;7;33" },
-	{ "light", "38;5;28", "38;5;160", "1;38;5;25", "38;5;242", "38;5;130",
-	  "38;5;30", "7", "1;38;5;231;48;5;130" },
-	{ "colorblind", "38;5;39", "38;5;208", "1;38;5;255", "38;5;245",
-	  "38;5;227", "38;5;175", "7", "1;38;5;16;48;5;227" },
-	{ "dracula", "38;5;84", "38;5;203", "1;38;5;141", "38;5;103",
-	  "38;5;228", "38;5;117", "38;5;16;48;5;141", "1;38;5;16;48;5;228" },
-	{ "nord", "38;5;108", "38;5;174", "1;38;5;110", "38;5;103",
-	  "38;5;222", "38;5;116", "38;5;16;48;5;110", "1;38;5;16;48;5;222" },
-	{ "gruvbox", "38;5;142", "38;5;167", "1;38;5;208", "38;5;245",
-	  "38;5;214", "38;5;109", "38;5;235;48;5;223", "1;38;5;235;48;5;214" },
-	{ "solarized", "38;5;64", "38;5;167", "1;38;5;33", "38;5;244",
-	  "38;5;136", "38;5;31", "7", "1;38;5;230;48;5;136" },
-	{ "green", "38;5;46", "38;5;34", "1;38;5;46", "38;5;28", "38;5;154",
-	  "38;5;40", "38;5;16;48;5;40", "1;38;5;16;48;5;154" },
-	{ "mono", "1", NULL, "1", "2", "1", NULL, "7", "1;7" },
 };
-enum { NTHEMES = sizeof themes / sizeof *themes };
-static const struct theme *theme = themes;
+static const struct theme plain = {
+	"default", "32", "31", "1;36", "90", "33", "36", "7", "1;7;33"
+}, mono = {
+	"mono", "1", NULL, "1", "2", "1", NULL, "7", "1;7"
+};
+static struct theme theme = {
+	"default", "32", "31", "1;36", "90", "33", "36", "7", "1;7;33"
+};
+static int theme_no = -1, theme_was; /* before one is being chosen */
+static int color_bits = 8;
+static int paint = 1; /* 0 = keep the background of the terminal */
+static char ground[64]; /* codes for the background and plain text, or "" */
+
+static void use_theme(int i)
+{
+	static char code[8][64];
+	static const int roles[6] = {
+		DK_GOOD, DK_BAD, DK_ACCENT, DK_DIM, DK_WARN, DK_ACCENT2
+	};
+	const struct dk_theme *t = dk_theme_get(i);
+	char a[24], b[24];
+	int k;
+
+	theme_no = i < 0 || i >= dk_theme_count() ? 0 : i;
+	ground[0] = 0;
+	/* On paper there is only the terminal's own background. */
+	if (paint && !once && color_bits > 4 && t->kind != DK_DEFAULT &&
+	    t->kind != DK_TERMINAL)
+		snprintf(ground, sizeof ground, ";%s;%s",
+		         dk_sgr(a, sizeof a, t->c[DK_BG], 1, color_bits),
+		         dk_sgr(b, sizeof b, t->c[DK_TEXT], 0, color_bits));
+	if (t->kind == DK_MONO || t->kind == DK_DEFAULT ||
+	    t->kind == DK_TERMINAL || color_bits <= 4) {
+		theme = t->kind == DK_MONO ? mono : plain;
+		theme.name = t->name;
+		return;
+	}
+	for (k = 0; k < 6; k++)
+		snprintf(code[k], sizeof code[k], "%s%s", k == 2 ? "1;" : "",
+		         dk_sgr(a, sizeof a, t->c[roles[k]], 0, color_bits));
+	snprintf(code[6], sizeof code[6], "%s;%s",
+	         dk_sgr(a, sizeof a, t->c[DK_SEL_FG], 0, color_bits),
+	         dk_sgr(b, sizeof b, t->c[DK_SEL_BG], 1, color_bits));
+	snprintf(code[7], sizeof code[7], "1;%s;%s",
+	         dk_sgr(a, sizeof a, t->c[DK_BG], 0, color_bits),
+	         dk_sgr(b, sizeof b, t->c[DK_WARN], 1, color_bits));
+	theme = (struct theme){ t->name, code[0], code[1], code[2], code[3],
+	                        code[4], code[5], code[6], code[7] };
+}
 
 #define BOLD     "1"
-#define UP       (theme->up)
-#define DOWN     (theme->down)
-#define TITLE    (theme->title)
-#define DIM      (theme->dim)
-#define WARN     (theme->warn)
-#define AVERAGE  (theme->average)
-#define SELECTED (theme->selected)
-#define ALERT    (theme->alert)
+#define UP       (theme.up)
+#define DOWN     (theme.down)
+#define TITLE    (theme.title)
+#define DIM      (theme.dim)
+#define WARN     (theme.warn)
+#define AVERAGE  (theme.average)
+#define SELECTED (theme.selected)
+#define ALERT    (theme.alert)
 
 static char frame[512 << 10]; /* pages are only touched when needed */
 static size_t flen;
@@ -2298,8 +2331,10 @@ static void set_sgr(const char *code)
 	if (!use_color || sgr == code)
 		return;
 	emits("\033[0");
+	emits(ground);
 	if (code) {
-		emits(";");
+		/* tmux ignores a sequence of more than 64 bytes. */
+		emits(ground[0] ? "m\033[" : ";");
 		emits(code);
 	}
 	emits("m");
@@ -2347,6 +2382,11 @@ static void begin_row(void)
 	row_text = flen;
 	col = 0;
 	sgr = NULL;
+	if (use_color && ground[0]) {
+		emits("\033[0");
+		emits(ground);
+		emits("m");
+	}
 }
 
 /* Finish a row, dropping it again if the terminal already shows the same. */
@@ -3993,7 +4033,7 @@ static void draw_report(int last)
 static void draw_help(int last)
 {
 	static const char *const keys[][2] = {
-		{ "up down tab", "select a coin, scroll the alerts" },
+		{ "up down j k tab", "select a coin, scroll the alerts" },
 		{ "enter esc", "open the chart, go back" },
 		{ "1-7 left right", "range of the chart" },
 		{ "c v", "candles, volume" },
@@ -4006,7 +4046,7 @@ static void draw_help(int last)
 		{ "x", "privacy mode: hide or show what you own" },
 		{ "s", "sort the list by change, value or name" },
 		{ "+ -", "add a coin, remove the selected one" },
-		{ "t", "next color theme" },
+		{ "t", "choose a color theme" },
 		{ "r", "refresh now" },
 		{ "q", "quit" },
 	};
@@ -4089,11 +4129,11 @@ static void draw_footer(const struct coin *c)
 		putf(ALERT, " %s ", alert_text);
 		put(NULL, " ");
 	}
-	if (theme_changed) {
+	if (picking) {
 		put(DIM, "Theme ");
-		put(TITLE, theme->name);
-		putf(DIM, "  t next  \"theme = %s\" in the configuration file keeps it",
-		     theme->name);
+		put(TITLE, theme.name);
+		putf(DIM, "  %d/%d  %s next  enter keep  esc cancel", theme_no + 1,
+		     dk_theme_count(), unicode ? "↑/↓" : "up/down");
 		end_row();
 		return;
 	}
@@ -4399,6 +4439,35 @@ static void toggle_privacy(void)
 	                    : "Privacy mode is off");
 }
 
+static void show_theme(int step)
+{
+	const int n = dk_theme_count();
+	use_theme((theme_no + step + n) % n);
+	dirty = 1;
+}
+
+/* A key while a theme is being chosen. */
+static void pick_key(char ch)
+{
+	char own[512], how[80], text[128];
+
+	if (ch == 't' || ch == 'j') {
+		show_theme(1);
+	} else if (ch == 'T' || ch == 'k') {
+		show_theme(-1);
+	} else if (ch == '\r' || ch == '\n') {
+		picking = 0;
+		dk_own_path(own, sizeof own, "dcfolio");
+		dk_save_theme(own, theme.name, how, sizeof how);
+		snprintf(text, sizeof text, "Theme %s, %s", theme.name, how);
+		show_notice(text);
+	} else if (ch == 27 || ch == 'q') {
+		picking = 0;
+		use_theme(theme_was);
+		dirty = 1;
+	}
+}
+
 static void read_keys(void)
 {
 	char k[64];
@@ -4413,8 +4482,8 @@ static void read_keys(void)
 		alert_text[0] = command_error[0] = 0;
 		dirty = 1;
 	}
-	if (theme_changed || notice[0]) {
-		theme_changed = notice[0] = 0;
+	if (notice[0]) {
+		notice[0] = 0;
 		dirty = 1;
 	}
 	for (i = 0; i < n; i++) {
@@ -4424,7 +4493,16 @@ static void read_keys(void)
 			ch = k[i];
 			if (asking)
 				continue;
-			if (ch == 'C')
+			if (picking) {
+				if (ch == 'A' || ch == 'D')
+					show_theme(-1);
+				else if (ch == 'B' || ch == 'C')
+					show_theme(1);
+				continue;
+			}
+			if (ch == 'P') /* F1 */
+				open_view(V_HELP);
+			else if (ch == 'C')
 				select_range(range_sel + 1);
 			else if (ch == 'D')
 				select_range(range_sel - 1);
@@ -4434,6 +4512,8 @@ static void read_keys(void)
 				select_coin(1);
 		} else if (asking && ch != 3) {
 			answer_key(ch);
+		} else if (picking && ch != 3) {
+			pick_key(ch);
 		} else if (ch == 'q' || ch == 'Q' || ch == 3) {
 			quit = 1;
 		} else if (ch >= '1' && ch < '1' + NRANGES) {
@@ -4452,9 +4532,10 @@ static void read_keys(void)
 			show_volume = !show_volume;
 			dirty = 1;
 		} else if (ch == 't' && use_color) {
-			theme = themes + (theme - themes + 1) % NTHEMES;
-			theme_changed = dirty = 1;
-			notice_until = mono_ms() + MESSAGE_TIME;
+			theme_was = theme_no;
+			picking = dirty = 1;
+		} else if (ch == 'j' || ch == 'k') {
+			select_coin(ch == 'j' ? 1 : -1);
 		} else if (ch == 'h') {
 			open_view(V_ALERTS);
 		} else if (ch == '?') {
@@ -4507,13 +4588,13 @@ static int64_t expire_messages(void)
 			command_error[0] = 0;
 		dirty = 1;
 	}
-	if ((notice[0] || theme_changed) && !asking && now >= notice_until) {
-		theme_changed = notice[0] = 0;
+	if (notice[0] && !asking && now >= notice_until) {
+		notice[0] = 0;
 		dirty = 1;
 	}
 	if (alert_text[0])
 		next = alert_until;
-	if ((notice[0] || theme_changed) && !asking && notice_until < next)
+	if (notice[0] && !asking && notice_until < next)
 		next = notice_until;
 	return next;
 }
@@ -4583,8 +4664,10 @@ static void usage(FILE *f)
 	      "  -r, --range RANGE     1h, 24h, 7d, 30d, 90d, 1y or all (default 24h)\n"
 	      "  -c, --currency CODE   quote currency (default usd)\n"
 	      "  -i, --interval SEC    refresh interval, 1-3600 (default 5)\n"
-	      "  -t, --theme NAME      default, light, colorblind, dracula, nord, gruvbox,\n"
-	      "                        solarized, green or mono\n"
+	      "  -t, --theme NAME      default, midnight, nord, gruvbox, dracula, solarized,\n"
+	      "                        ember, paper, snow, green, amber, contrast,\n"
+	      "                        colorblind, mono, terminal, aurora, forest, candy,\n"
+	      "                        lagoon, neon, fjord or harvest\n"
 	      "      --candles         draw candles instead of a line\n"
 	      "      --volume          draw volume bars\n"
 	      "  -w, --watch           only watch the alerts, for running in the background\n"
@@ -4603,7 +4686,7 @@ static void usage(FILE *f)
 	      "      m = set a move alert, b = count it from the price now,\n"
 	      "      u = upper limit, l = lower limit, h = past alerts,\n"
 	      "      p = portfolio, d = report, s = sort, + = add a coin,\n"
-	      "      - = remove it, r = refresh, t = next theme,\n"
+	      "      - = remove it, r = refresh, t = theme,\n"
 	      "      x = hide what you own, ? = show the keys, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dcfolio/config (see man 5 dcfolio)\n",
@@ -5085,12 +5168,9 @@ static int global_option(const char *name, const char *value)
 			die("interval must be 1-3600 seconds", value);
 		interval_ms = (int)n * 1000;
 	} else if (!strcmp(name, "theme")) {
-		int i;
-		for (i = 0; i < NTHEMES && strcasecmp(value, themes[i].name); i++)
-			;
-		if (i == NTHEMES)
+		theme_no = dk_theme_find(value);
+		if (theme_no < 0)
 			die("unknown theme", value);
-		theme = &themes[i];
 	} else if (!strcmp(name, "sort")) {
 		int i;
 		for (i = 0; i < NSORTS && strcasecmp(value, sorts[i]); i++)
@@ -5673,14 +5753,23 @@ static void adopt_dctick(int argc, char **argv)
 int main(int argc, char **argv)
 {
 	const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
+	struct dk_config shared;
 	int i;
 
 	unicode = locale_is_utf8();
 	if ((nc && *nc) || !isatty(STDOUT_FILENO) || (term && !strcmp(term, "dumb")))
 		use_color = 0;
 	adopt_dctick(argc, argv);
+	dk_load(&shared); /* first, because options may name the user's themes */
+	if (shared.ascii == 1)
+		unicode = 0;
+	if (shared.color == 0)
+		use_color = 0;
 	read_config();
 	parse_args(argc, argv);
+	color_bits = shared.color > 0 ? shared.color : dk_color_bits() == 24 ? 24 : 8;
+	paint = shared.background != 0;
+	use_theme(theme_no < 0 ? shared.theme : theme_no);
 
 	setenv("RES_OPTIONS", "timeout:2 attempts:2", 0); /* bound DNS stalls */
 	prctl(PR_SET_TIMERSLACK, 50000000UL); /* let the kernel batch wakeups */
