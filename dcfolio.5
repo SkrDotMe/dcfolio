@@ -177,8 +177,13 @@ Time between price updates, 1\-3600.
 The default is 5.
 .TP
 .BI "theme = " NAME
-.BR default ", " light ", " colorblind ", " dracula ", " nord ", " gruvbox ,
-.BR solarized ", " green " or " mono .
+.BR default ", " midnight ", " nord ", " gruvbox ", " dracula ", " solarized ,
+.BR ember ", " paper ", " snow ", " green ", " amber ", " contrast ,
+.BR colorblind ", " mono ", " terminal ", " aurora ", " forest ", " candy ,
+.BR lagoon ", " neon ", " fjord " or " harvest .
+Without this line, the theme is taken from
+.IR ~/.config/dc/config ,
+optional settings that the dc programs share, if there is one.
 .TP
 .BI "sort = " ORDER
 Order of the list:

@@ -77,7 +77,7 @@ dcfolio --json night btc           # the same values and more for scripts
 
 | Key | Action |
 |---|---|
-| `↑` `↓`, `Tab` | change the coin |
+| `↑` `↓`, `j` `k`, `Tab` | change the coin |
 | `Enter`, `Esc` | open the chart, return to the watchlist |
 | `1`-`7`, `←` `→` | change the chart range |
 | `c` | switch between line and candles |
@@ -88,12 +88,12 @@ dcfolio --json night btc           # the same values and more for scripts
 | `s` | sort by change, value or name |
 | `+`, `-` | [add a coin](#adding-coins), remove the selected one |
 | `x` | [privacy mode](#privacy-mode) on or off |
-| `t` | next color theme |
+| `t` | choose a color theme |
 | `u`, `l` | set or remove the upper and lower [limit](#alerts) of the coin |
 | `m` | set or remove the [move alert](#move-alerts) of the coin |
 | `b` | count its move alert from the current price |
 | `r` | refresh now |
-| `?` | show the keys |
+| `?`, `F1` | show the keys |
 | `q`, `Ctrl-C` | quit |
 
 ### Candles and volume
@@ -107,21 +107,42 @@ no volume bars, and their candles are built from price samples.
 
 ### Themes
 
-![The same chart in all nine themes](screenshots/themes.png)
+![The same chart in different themes](screenshots/themes.png)
 
 | Theme | |
 |---|---|
 | `default` | the 16 standard colors, so it follows the colors of your terminal |
-| `light` | darker colors for a white background |
-| `colorblind` | blue for up and orange for down instead of green and red |
-| `dracula`, `nord`, `gruvbox`, `solarized` | close to the well-known palettes |
-| `green` | an old green monitor |
-| `mono` | no colors, only bold, dim and inverse text |
+| `midnight` | dark blue with clear colors |
+| `nord`, `gruvbox`, `dracula`, `solarized` | the well-known palettes |
+| `ember` | glowing reds and yellows |
+| `paper`, `snow` | light: warm and cool |
+| `green`, `amber` | old monitors |
+| `contrast` | strong colors on black, the easiest to read |
+| `colorblind` | nothing depends on telling red from green |
+| `mono` | grays only |
+| `terminal` | the 16 colors and the background of your terminal |
+| `aurora`, `forest`, `candy`, `lagoon`, `neon`, `fjord`, `harvest` | more colorful ones |
 
-Press `t` to try them out, then choose one with `--theme nord`, or `theme = nord`
-in the configuration file. Themes do not change the background, so they look best
-on a terminal with a matching one. All but `default` and `mono` need a terminal
-with 256 colors.
+Press `t` and go through them with the arrow keys. `Enter` keeps the one on the
+screen, `Esc` brings the old one back. It is saved as
+`theme = nord` in the configuration file; `--theme nord` chooses one for one time.
+All but `default`, `mono` and `terminal` need a terminal with 256 colors.
+
+### Settings shared by the dc programs
+
+This is optional. If you make the file `~/.config/dc/config`, all dc programs that
+know it take their theme from there, and `t` in one of them changes it for all:
+
+```ini
+theme = nord
+background = theme   # or terminal: leave the background alone
+color = auto         # or none, 16, 256, true
+ascii = no
+```
+
+A theme on the command line or in the configuration file of dcfolio goes before
+it. Your own themes can be in `~/.config/dc/themes/NAME.theme`, with lines such as
+`background = #101418`; the names of the colors are in `dckit.h`.
 
 ### Holdings
 

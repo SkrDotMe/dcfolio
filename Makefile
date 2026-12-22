@@ -7,7 +7,7 @@ ALL_CFLAGS  = -std=gnu11 -Wall -Wextra -fstack-protector-strong $(CFLAGS)
 ALL_LDFLAGS = -Wl,-z,relro,-z,now -Wl,--as-needed $(LDFLAGS)
 LDLIBS     += -lssl -lcrypto
 
-dcfolio: dcfolio.c
+dcfolio: dcfolio.c dckit.h
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(ALL_LDFLAGS) -o $@ $< $(LDLIBS)
 
 debug: CFLAGS = -O1 -g -fsanitize=address,undefined

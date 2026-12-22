@@ -54,9 +54,10 @@ range = 24h
 # Seconds between price updates, 1-3600
 interval = 5
 
-# Colors: default, light, colorblind, dracula, nord, gruvbox, solarized, green
-# or mono. Press t in dcfolio to try them out.
-theme = default
+# Colors: default, midnight, nord, gruvbox, dracula, solarized, ember, paper,
+# snow, green, amber, contrast, colorblind, mono, terminal and more. The key t
+# shows them all and changes this line. Leave it out to use ~/.config/dc/config.
+#theme = default
 
 # Order of the list: config (as above), change, value or name
 sort = config
