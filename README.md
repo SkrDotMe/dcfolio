@@ -57,6 +57,7 @@ dctick --json night btc           # the same values and more for scripts
 | `-1`, `--once` | print once and exit; automatic when not on a terminal |
 | `-l`, `--line` | print all coins on one short line and exit |
 | `-j`, `--json` | print the values as JSON and exit |
+| `-p`, `--private` | [do not show what you own](#privacy-mode) |
 | `--ascii`, `--unicode` | force plain ASCII or Braille drawing |
 | `--no-color` | disable colors; the `NO_COLOR` variable works too |
 
@@ -72,6 +73,7 @@ dctick --json night btc           # the same values and more for scripts
 | `d` | [report](#report) of how the coins did |
 | `s` | sort by change, value or name |
 | `+`, `-` | [add a coin](#adding-coins), remove the selected one |
+| `x` | [privacy mode](#privacy-mode) on or off |
 | `t` | next color theme |
 | `u`, `l` | set or remove the upper and lower [limit](#alerts) of the coin |
 | `m` | set or remove the [move alert](#move-alerts) of the coin |
@@ -143,6 +145,14 @@ paid is drawn as a line.
 Press `d` for a report of the range chosen with `1`-`7`: how much each coin and your
 holdings rose or fell, the high and the low, the volume traded, and the alerts that
 fired. The coins are listed from the best to the worst. Nothing is sent anywhere.
+
+### Privacy mode
+
+Press `x` to hide what you own, for example before you share your screen, and again to
+show it. `dctick --private` starts with it on. Amounts, values, average prices and
+profits are left out of every view, as well as of `--once` and `--json`; the portfolio
+does not open, and the list is not sorted by value. The mode is not remembered: without
+the option everything is shown at the next start.
 
 ### Adding coins
 
