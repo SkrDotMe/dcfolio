@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.11.0"
+#define VERSION       "1.12.0"
 #define MAX_COINS     16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
@@ -143,6 +143,7 @@ static enum question {
 } asking;
 static char answer[48];
 static char add_request[48], remove_request[48]; /* see apply_requests() */
+static int privacy; /* do not show what is owned */
 static int from_list; /* no coins on the command line */
 static int scrolled; /* in the alert history */
 static enum { S_CONFIG, S_CHANGE, S_VALUE, S_NAME, NSORTS } sort_by;
@@ -159,6 +160,17 @@ static void render(void);
 static void read_keys(void);
 static int price_decimals(double v);
 static const char *quote_name(const struct coin *c);
+
+/* The holding and its price as far as they may be shown. */
+static double owned(const struct coin *c)
+{
+	return privacy ? 0 : c->hold;
+}
+
+static double paid(const struct coin *c)
+{
+	return privacy ? 0 : c->avg;
+}
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -2627,7 +2639,7 @@ static void draw_chart(const struct coin *c, const struct series *s, int h)
 	const struct { double v; unsigned char fill; } levels[] = {
 		{ c->above, F_ABOVE }, { c->below, F_BELOW },
 		{ move_limit(c, 1), F_ABOVE }, { move_limit(c, -1), F_BELOW },
-		{ c->avg, F_AVERAGE }, { c->move > 0 ? c->base : 0, F_BASE },
+		{ paid(c), F_AVERAGE }, { c->move > 0 ? c->base : 0, F_BASE },
 	};
 	const int nlevels = sizeof levels / sizeof *levels;
 	static double label[MAX_ROWS];
@@ -2864,13 +2876,15 @@ static double sort_value(const struct coin *c)
 
 static void update_order(void)
 {
+	/* The order by value would tell which holdings are the largest. */
+	const int by = privacy && sort_by == S_VALUE ? S_CONFIG : (int)sort_by;
 	int i, j;
 	for (i = 0; i < ncoins; i++) { /* insertion sort: few coins, stable */
 		const struct coin *c = &coins[i];
-		for (j = i; j > 0 && sort_by != S_CONFIG; j--) {
+		for (j = i; j > 0 && by != S_CONFIG; j--) {
 			const struct coin *o = &coins[order[j - 1]];
-			if (sort_by == S_NAME ? strcmp(o->sym, c->sym) <= 0
-			                      : sort_value(o) >= sort_value(c))
+			if (by == S_NAME ? strcmp(o->sym, c->sym) <= 0
+			                 : sort_value(o) >= sort_value(c))
 				break;
 			order[j] = order[j - 1];
 		}
@@ -2938,24 +2952,24 @@ static void draw_header(const struct coin *c)
 		put(DIM, c->name);
 	}
 	end_row();
-	if (c->hold > 0) {
+	if (owned(c) > 0) {
 		char tmp[80];
 		const double gain = holding_gain(c);
 		begin_row();
 		putf(DIM, " Holding ");
-		putf(NULL, "%.10g", c->hold);
+		putf(NULL, "%.10g", owned(c));
 		put(DIM, " = ");
-		put(BOLD, fmt_value(tmp, sizeof tmp, c->hold * c->price));
+		put(BOLD, fmt_value(tmp, sizeof tmp, owned(c) * c->price));
 		putf(NULL, " %s  ", quote_name(c));
 		put(gain_color(gain), fmt_gain(tmp, sizeof tmp, gain));
 		put(DIM, " 24h");
-		if (c->avg > 0) {
+		if (paid(c) > 0) {
 			put(DIM, "  Avg ");
-			putf(NULL, "%.10g", c->avg);
+			putf(NULL, "%.10g", paid(c));
 			put(DIM, "  P/L ");
-			put(gain_color(c->price - c->avg),
-			    fmt_profit(tmp, sizeof tmp, c->hold * c->price,
-			               c->hold * c->avg));
+			put(gain_color(c->price - paid(c)),
+			    fmt_profit(tmp, sizeof tmp, owned(c) * c->price,
+			               owned(c) * paid(c)));
 		}
 	}
 	if (has_alert(c)) {
@@ -2966,17 +2980,17 @@ static void draw_header(const struct coin *c)
 			           " (custom)", --d);
 		while (d > D_NONE && text_width(tmp) + 6 > cols);
 		/* Share the row with the holding when there is room. */
-		if (c->hold > 0 && col + 9 + text_width(tmp) <= cols) {
+		if (owned(c) > 0 && col + 9 + text_width(tmp) <= cols) {
 			put(NULL, "  ");
 		} else {
-			if (c->hold > 0)
+			if (owned(c) > 0)
 				end_row();
 			begin_row();
 		}
 		put(DIM, " Alert");
 		put(NULL, tmp);
 	}
-	if (c->hold > 0 || has_alert(c))
+	if (owned(c) > 0 || has_alert(c))
 		end_row();
 	if (rows >= 16) {
 		begin_row();
@@ -3035,26 +3049,26 @@ static void draw_list(int last)
 		WIDEN(pair_w, tmp);
 		WIDEN(alert_w, short_alerts(tmp, sizeof tmp, c, D_NONE));
 		WIDEN(limits_w, short_alerts(tmp, sizeof tmp, c, D_LIMITS));
-		held += c->hold > 0;
+		held += owned(c) > 0;
 		if (!c->updated) {
-			missing += c->hold > 0;
+			missing += owned(c) > 0;
 			continue;
 		}
 		WIDEN(price_w, fmt_price(tmp, sizeof tmp, c->price,
 		                         price_decimals(c->price)));
 		if (c->updated > newest)
 			newest = c->updated;
-		if (c->hold > 0) {
-			total += c->hold * c->price;
+		if (owned(c) > 0) {
+			total += owned(c) * c->price;
 			gain += holding_gain(c); /* unknown if any part is */
-			WIDEN(value_w, fmt_value(tmp, sizeof tmp, c->hold * c->price));
+			WIDEN(value_w, fmt_value(tmp, sizeof tmp, owned(c) * c->price));
 			WIDEN(gain_w, fmt_gain(tmp, sizeof tmp, holding_gain(c)));
-			if (c->avg > 0) {
-				cost += c->hold * c->avg;
-				worth += c->hold * c->price;
+			if (paid(c) > 0) {
+				cost += owned(c) * paid(c);
+				worth += owned(c) * c->price;
 				WIDEN(profit_w, fmt_profit(tmp, sizeof tmp,
-				                           c->hold * c->price,
-				                           c->hold * c->avg));
+				                           owned(c) * c->price,
+				                           owned(c) * paid(c)));
 			}
 		}
 	}
@@ -3150,7 +3164,7 @@ static void draw_list(int last)
 				put(NULL, "  ");
 			}
 			if (y == 0 && c->updated) {
-				const int own = c->hold > 0;
+				const int own = owned(c) > 0;
 				const double g = own ? holding_gain(c) : 0;
 				fmt_price(tmp, sizeof tmp, c->price,
 				          price_decimals(c->price));
@@ -3160,12 +3174,12 @@ static void draw_list(int last)
 				put_change(c->change);
 				if (value_w)
 					putf(NULL, "%*s", value_w, !own ? "" :
-					     fmt_value(tmp, sizeof tmp, c->hold * c->price));
+					     fmt_value(tmp, sizeof tmp, owned(c) * c->price));
 				if (profit_w)
-					putf(gain_color(c->price - c->avg), "%*s", profit_w,
-					     !own || c->avg <= 0 ? "" :
-					     fmt_profit(tmp, sizeof tmp, c->hold * c->price,
-					                c->hold * c->avg));
+					putf(gain_color(c->price - paid(c)), "%*s", profit_w,
+					     !own || paid(c) <= 0 ? "" :
+					     fmt_profit(tmp, sizeof tmp, owned(c) * c->price,
+					                owned(c) * paid(c)));
 				if (gain_w)
 					putf(gain_color(g), "%*s", gain_w, !own ? "" :
 					     fmt_gain(tmp, sizeof tmp, g));
@@ -3603,7 +3617,7 @@ static void draw_report(int last)
 		WIDEN(lo_w, fmt_price(tmp, sizeof tmp, lo, dec));
 		if (period_volume(c, range_sel) > 0)
 			vol_w = 8;
-		if (c->hold > 0) {
+		if (owned(c) > 0) {
 			held = 1;
 			WIDEN(gain_w, fmt_gain(tmp, sizeof tmp,
 			                       period_gain(c, range_sel)));
@@ -3690,7 +3704,7 @@ static void draw_report(int last)
 			putf(NULL, "%*s", lo_w, fmt_price(tmp, sizeof tmp, lo, dec));
 		if (gain_w) {
 			const double g = period_gain(c, range_sel);
-			putf(gain_color(g), "%*s", gain_w, c->hold <= 0 ? "" :
+			putf(gain_color(g), "%*s", gain_w, owned(c) <= 0 ? "" :
 			     fmt_gain(tmp, sizeof tmp, g));
 		}
 		if (vol_w && period_volume(c, range_sel) > 0)
@@ -3737,6 +3751,7 @@ static void draw_help(int last)
 		{ "h", "past alerts" },
 		{ "p", "value of all holdings" },
 		{ "d", "report: how the coins did over the range" },
+		{ "x", "privacy mode: hide or show what you own" },
 		{ "s", "sort the list by change, value or name" },
 		{ "+ -", "add a coin, remove the selected one" },
 		{ "t", "next color theme" },
@@ -3767,6 +3782,14 @@ static void put_hints(const char *const *hints, int n)
 		put(DIM, *hints);
 		gap = "  ";
 	}
+}
+
+static int any_holding(void)
+{
+	int i;
+	for (i = 0; i < ncoins && coins[i].hold <= 0; i++)
+		;
+	return i < ncoins;
 }
 
 static void draw_footer(const struct coin *c)
@@ -3840,10 +3863,10 @@ static void draw_footer(const struct coin *c)
 		const char *const hints[] = {
 			custom && alerts_shown ? "* custom alert" : "",
 			unicode ? "↑/↓ select" : "up/down select", "enter chart",
-			"q quit", "? keys", "m move alert",
+			"q quit", "? keys", privacy ? "x show all" : "", "m move alert",
 			c->move > 0 ? "b set base" : "", "u/l limits", "h alerts",
-			c->hold > 0 ? "p portfolio" : "", "d report", "s sort",
-			"+/- coins",
+			owned(c) > 0 ? "p portfolio" : "", "d report", "s sort",
+			"+/- coins", !privacy && any_holding() ? "x privacy" : "",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
 	} else if (view == V_ALERTS || view == V_HELP) {
@@ -3855,7 +3878,7 @@ static void draw_footer(const struct coin *c)
 	} else if (view == V_REPORT) {
 		const char *const hints[] = {
 			unicode ? "1-7 ←/→ range" : "1-7 range", "esc back", "q quit",
-			"? keys",
+			"? keys", privacy ? "x show all" : any_holding() ? "x privacy" : "",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
 	} else if (view == V_TOTAL) {
@@ -3868,9 +3891,9 @@ static void draw_footer(const struct coin *c)
 		const char *const hints[] = {
 			unicode ? "1-7 ←/→ range" : "1-7 range", "c candles", "v volume",
 			ncoins > 1 ? "tab coin" : "", ncoins > 1 ? "esc list" : "",
-			"q quit", "? keys", "m move alert",
+			"q quit", "? keys", privacy ? "x show all" : "", "m move alert",
 			c->move > 0 ? "b set base" : "", "u/l limits", "h alerts",
-			"+/- coins",
+			"+/- coins", !privacy && any_holding() ? "x privacy" : "",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
 	}
@@ -4099,22 +4122,25 @@ static void answer_key(char ch)
 }
 
 /* Is there something to show as the portfolio? */
-static int any_holding(void)
-{
-	int i;
-	for (i = 0; i < ncoins && coins[i].hold <= 0; i++)
-		;
-	return i < ncoins;
-}
-
 static void next_sort(void)
 {
 	char text[96];
 	sort_by = (sort_by + 1) % NSORTS;
+	if (privacy && sort_by == S_VALUE)
+		sort_by = S_NAME;
 	snprintf(text, sizeof text, "Sorted by %s, \"sort = %s\" in the "
 	         "configuration file keeps it", sort_by == S_CONFIG
 	         ? "configuration" : sorts[sort_by], sorts[sort_by]);
 	show_notice(text);
+}
+
+static void toggle_privacy(void)
+{
+	privacy = !privacy;
+	if (privacy && view == V_TOTAL)
+		view = back_to;
+	show_notice(privacy ? "Privacy mode is on, x turns it off"
+	                    : "Privacy mode is off");
 }
 
 static void read_keys(void)
@@ -4177,10 +4203,14 @@ static void read_keys(void)
 			open_view(V_ALERTS);
 		} else if (ch == '?') {
 			open_view(V_HELP);
+		} else if (ch == 'x') {
+			toggle_privacy();
 		} else if (ch == 'd') {
 			open_view(V_REPORT);
 		} else if (ch == 'p') {
-			if (any_holding())
+			if (privacy)
+				show_notice("Privacy mode is on, x turns it off");
+			else if (any_holding())
 				open_view(V_TOTAL);
 			else
 				show_notice("no holdings yet, add them with hold= in the "
@@ -4305,6 +4335,7 @@ static void usage(FILE *f)
 	      "  -1, --once            print once and exit\n"
 	      "  -l, --line            print one short line and exit, for status bars\n"
 	      "  -j, --json            print the values as JSON and exit\n"
+	      "  -p, --private         do not show what you own (key: x)\n"
 	      "      --ascii           draw with plain ASCII characters\n"
 	      "      --unicode         draw with Braille characters\n"
 	      "      --no-color        disable colors (also: NO_COLOR)\n"
@@ -4317,7 +4348,7 @@ static void usage(FILE *f)
 	      "      u = upper limit, l = lower limit, h = past alerts,\n"
 	      "      p = portfolio, d = report, s = sort, + = add a coin,\n"
 	      "      - = remove it, r = refresh, t = next theme,\n"
-	      "      ? = show the keys, q = quit\n"
+	      "      x = hide what you own, ? = show the keys, q = quit\n"
 	      "\n"
 	      "Configuration: ~/.config/dctick/config (see man 5 dctick)\n",
 	      f);
@@ -4955,6 +4986,8 @@ static void parse_args(int argc, char **argv)
 			candles = 1;
 		} else if (!strcmp(a, "--volume")) {
 			show_volume = 1;
+		} else if (is_option(a, "-p", "--private")) {
+			privacy = 1;
 		} else if (!strcmp(a, "--ascii")) {
 			unicode = 0;
 		} else if (!strcmp(a, "--unicode")) {
@@ -5037,7 +5070,7 @@ static void print_json(void)
 
 	puts("[");
 	for (c = coins; c < coins + ncoins; c++) {
-		const double value = c->hold * c->price, cost = c->hold * c->avg;
+		const double value = owned(c) * c->price, cost = owned(c) * paid(c);
 		const int ok = c->updated > 0;
 
 		printf("  {");
@@ -5056,15 +5089,15 @@ static void print_json(void)
 		json_number("volume_24h", c->volume, ok);
 		json_number("market_cap", c->mcap, ok && c->mcap > 0);
 		json_number("updated", (double)c->updated, ok);
-		if (c->hold > 0) {
-			json_number("amount", c->hold, 1);
+		if (owned(c) > 0) {
+			json_number("amount", owned(c), 1);
 			json_number("value", value, ok);
 			json_number("value_change_24h", holding_gain(c), ok);
-			json_number("average_price", c->avg, c->avg > 0);
-			json_number("profit", value - cost, ok && c->avg > 0);
+			json_number("average_price", paid(c), paid(c) > 0);
+			json_number("profit", value - cost, ok && paid(c) > 0);
 			json_number("profit_percent",
-			            c->avg > 0 ? round2((c->price / c->avg - 1) * 100) : 0,
-			            ok && c->avg > 0);
+			            paid(c) > 0 ? round2((c->price / paid(c) - 1) * 100) : 0,
+			            ok && paid(c) > 0);
 		}
 		putchar(',');
 		if (c->error[0])

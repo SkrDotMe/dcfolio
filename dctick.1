@@ -104,6 +104,13 @@ Print the values as a JSON array with one object per coin and exit.
 Unknown values are
 .BR null .
 .TP
+.BR \-p ", " \-\-private
+Do not show what is owned: amounts, values, average prices and profits are left
+out of every view and of
+.B \-\-once
+and
+.BR \-\-json .
+.TP
 .B \-\-ascii
 Draw with plain ASCII characters.
 .TP
@@ -175,6 +182,12 @@ or
 .TP
 .B \-
 Remove the selected coin.
+.TP
+.B x
+Turn the privacy mode, the same as
+.BR \-\-private ,
+on or off.
+It is not remembered.
 .TP
 .B t
 Next color theme.
