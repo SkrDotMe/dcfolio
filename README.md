@@ -24,6 +24,18 @@ This also installs the manual pages: `man dcfolio` for the program and
 `man 5 dcfolio` for the configuration file. Without installing, read them with
 `man ./dcfolio.1`. `sudo make uninstall` removes everything again.
 
+### Optional: libraries for the debug build
+
+**You can skip this.** Building with `make`, installing and using dcfolio do not need it.
+Only `make debug`, a build for developers, uses AddressSanitizer and
+UndefinedBehaviorSanitizer, which look for memory errors. If the linker then says
+`cannot find libasan.so`, install them:
+
+| System | Command |
+|---|---|
+| Fedora, RHEL, Rocky, Alma | `sudo dnf install libasan libubsan` |
+| Debian, Ubuntu | `sudo apt install build-essential`, which has them |
+
 ### Coming from dctick
 
 Up to version 1.13 this program was called dctick. Quit it, and remove the old one:
