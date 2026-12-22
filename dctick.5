@@ -66,6 +66,35 @@ this file.
 .PP
 Prices are in the currency of the file and use a point for decimals.
 They are ignored when another currency is chosen on the command line.
+.SH ASSETS
+.TP
+.BI "asset = " NAME " hold=" AMOUNT " \fR[\fP" setting = "value\fR]...\fP"
+Something else that you own, one per line, at most 16.
+It is shown below the coins and counts in the total.
+Assets are left out when coins are given on the command line.
+.IP
+Without a price,
+.I NAME
+is a currency, such as
+.B usd
+or
+.BR eur .
+Its exchange rate is fetched from CoinGecko once an hour.
+USDT and USDC count as US dollars.
+.PP
+The other settings are:
+.TP
+.BI price= PRICE
+What one is worth.
+It stays the same until it is changed here.
+.TP
+.BI avg= PRICE
+Average price you paid for one.
+.PP
+These prices can end with a currency, as in
+.BR 2.5usd .
+Otherwise they are in the currency of the file.
+They are converted when another currency is shown.
 .SH COMMANDS
 .TP
 .BI "on_above = " COMMAND
@@ -172,6 +201,9 @@ The default is
 coin = night hold=5000 avg=0.042 above=0.035 below=0.030
 coin = btc hold=0.05 avg=39500
 coin = eth move=5%
+
+asset = eur hold=800
+asset = u\-coin hold=120 price=2.5usd avg=1.8usd
 
 on_above = ntfy publish mytopic "%coin% rose above %limit%"
 on_move = ntfy publish mytopic "%coin% moved %move% to %price%"

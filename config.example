@@ -23,6 +23,15 @@ coin = eth
 #coin = eth move=5%
 #coin = sol move=10% base=150
 
+# Other things you own. They count in the total, but have no chart or alerts.
+#   hold   amount you own
+#   price  what one is worth; leave it out if the name is a currency
+#   avg    average price you paid for one
+# Prices can end with a currency, as in 2.5usd.
+#asset = usd hold=1500
+#asset = eur hold=800
+#asset = u-coin hold=120 price=2.5usd avg=1.8usd
+
 # Command to run when an alert of the coin fires, for example to send a push
 # message with ntfy. It is run directly, not through a shell.
 # Available: %coin% %price% %limit% %currency% %change% %time%
