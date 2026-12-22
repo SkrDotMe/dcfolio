@@ -1,16 +1,16 @@
 .\" SPDX-License-Identifier: MIT
-.TH DCTICK 5 2026-12-20 dctick "File Formats"
+.TH DCFOLIO 5 2026-12-22 dcfolio "File Formats"
 .SH NAME
-dctick \- configuration file of dctick
+dcfolio \- configuration file of dcfolio
 .SH SYNOPSIS
-.I \(ti/.config/dctick/config
+.I \(ti/.config/dcfolio/config
 .SH DESCRIPTION
-.BR dctick (1)
+.BR dcfolio (1)
 reads this file at startup if it exists.
 If
 .B XDG_CONFIG_HOME
 is set, the file is
-.IR $XDG_CONFIG_HOME/dctick/config .
+.IR $XDG_CONFIG_HOME/dcfolio/config .
 .PP
 Each line has the form
 .IB name " = " value \fR.
@@ -19,7 +19,7 @@ Empty lines are ignored, and a
 at the start of a word begins a comment.
 Options on the command line override the file.
 .PP
-.B dctick
+.B dcfolio
 never changes this file.
 .SH COINS
 .TP
@@ -60,7 +60,7 @@ Needs
 .BR move .
 .PP
 Alerts can also be changed, and coins added and removed, with the keys of
-.BR dctick (1).
+.BR dcfolio (1).
 A changed alert stays in force until the same setting of the coin is changed in
 this file.
 .PP
@@ -212,4 +212,4 @@ currency = eur
 theme = nord
 .EE
 .SH SEE ALSO
-.BR dctick (1)
+.BR dcfolio (1)

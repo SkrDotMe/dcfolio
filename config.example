@@ -1,6 +1,6 @@
-# Example configuration for dctick
+# Example configuration for dcfolio
 #
-# Copy this file to ~/.config/dctick/config and edit it to taste.
+# Copy this file to ~/.config/dcfolio/config and edit it to taste.
 # A # starts a comment. Command line options override this file.
 
 # Coins to show, one per line. Use a ticker such as btc, or a CoinGecko id that
@@ -17,7 +17,7 @@ coin = eth
 #   move   alert each time the price has moved this much up or down
 #   base   price to count the first move from; without it, the first one seen
 # Prices are in the currency chosen below. Use a point for decimals. The alerts can
-# also be set with the keys u, l and m in dctick, and coins added with +.
+# also be set with the keys u, l and m in dcfolio, and coins added with +.
 #coin = night hold=5000 avg=0.042 above=0.035 below=0.025
 #coin = btc hold=0.05 avg=39500
 #coin = eth move=5%
@@ -55,7 +55,7 @@ range = 24h
 interval = 5
 
 # Colors: default, light, colorblind, dracula, nord, gruvbox, solarized, green
-# or mono. Press t in dctick to try them out.
+# or mono. Press t in dcfolio to try them out.
 theme = default
 
 # Order of the list: config (as above), change, value or name

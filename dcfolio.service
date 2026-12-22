@@ -1,10 +1,10 @@
-# systemd user service that watches the alerts in ~/.config/dctick/config.
+# systemd user service that watches the alerts in ~/.config/dcfolio/config.
 # See "Alerts in the background" in README.md.
 [Unit]
-Description=dctick price alerts
+Description=dcfolio price alerts
 
 [Service]
-ExecStart=/usr/local/bin/dctick --watch
+ExecStart=/usr/local/bin/dcfolio --watch
 Restart=on-failure
 RestartSec=30
 # 2 = mistake in the configuration, trying again does not help
