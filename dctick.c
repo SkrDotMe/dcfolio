@@ -35,8 +35,9 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.12.0"
+#define VERSION       "1.13.0"
 #define MAX_COINS     16
+#define MAX_ASSETS    16
 #define MAX_ARGS      64
 #define MAX_LINE      1024    /* in the configuration file */
 #define MAX_ROWS      200
@@ -51,6 +52,7 @@
 #define DUE_SLACK     300     /* ms, lets neighbouring refreshes share a wakeup */
 #define LIST_HISTORY  1800000 /* ms between sparkline updates */
 #define CHANGE_MAXAGE 21600000 /* ms, see needed_history() */
+#define RATES_AGE     3600000 /* ms between exchange rate updates */
 #define MESSAGE_TIME  30000   /* ms a message stays at the bottom */
 #define NEVER         INT64_MAX
 
@@ -120,10 +122,32 @@ struct coin {
 	struct series s[NRANGES];
 };
 
+/* Other things that are owned: money, and what has no market to ask. */
+struct money {
+	double v;
+	char code[12];
+	double rate;          /* to the quote currency, 0 = not known */
+};
+
+struct asset {
+	char name[16];
+	double hold;
+	struct money price, avg; /* avg.v = 0: not given */
+	int cash;             /* the name is a currency and has no price */
+};
+
 enum result { OK, E_FAIL, E_NOTFOUND };
 
 static struct coin coins[MAX_COINS];
 static int ncoins, cur, range_sel = R_24H;
+static struct asset assets[MAX_ASSETS];
+static int nassets;
+static struct {
+	int needed;           /* some asset is in another currency */
+	int known, fails;     /* requests that succeeded or failed in a row */
+	int64_t next;         /* monotonic ms */
+	char error[96];
+} rates;
 static enum view { V_CHART, V_LIST, V_TOTAL, V_ALERTS, V_HELP, V_REPORT,
                    V_NONE } view;
 static enum view back_to; /* the view before the last three */
@@ -160,6 +184,7 @@ static void render(void);
 static void read_keys(void);
 static int price_decimals(double v);
 static const char *quote_name(const struct coin *c);
+static int64_t backoff(int fails);
 
 /* The holding and its price as far as they may be shown. */
 static double owned(const struct coin *c)
@@ -170,6 +195,46 @@ static double owned(const struct coin *c)
 static double paid(const struct coin *c)
 {
 	return privacy ? 0 : c->avg;
+}
+
+static double asset_price(const struct asset *a)
+{
+	return a->price.v * a->price.rate;
+}
+
+static double asset_value(const struct asset *a)
+{
+	return a->hold * asset_price(a);
+}
+
+/* What was paid, 0 = not known. */
+static double asset_cost(const struct asset *a)
+{
+	return a->hold * a->avg.v * a->avg.rate;
+}
+
+static double assets_value(void)
+{
+	double sum = 0;
+	int i;
+	for (i = 0; i < nassets; i++)
+		sum += asset_value(&assets[i]);
+	return sum;
+}
+
+/* Is the value of some asset not known? */
+static int assets_partial(void)
+{
+	int i;
+	for (i = 0; i < nassets && asset_price(&assets[i]) > 0; i++)
+		;
+	return i < nassets;
+}
+
+/* A list is of use for one coin as well when there are assets below it. */
+static int has_list(void)
+{
+	return ncoins > 1 || nassets;
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -828,6 +893,61 @@ static enum result gecko_ticker(struct coin **list, int n)
 		}
 	}
 	return OK;
+}
+
+/* The prices are in dollar coins, which are taken as dollars everywhere. */
+static const char *rate_code(const char *code)
+{
+	return !strcmp(code, "USDT") || !strcmp(code, "USDC") ? "USD" : code;
+}
+
+/* How much of a currency one bitcoin is worth, 0 = not listed. */
+static double per_bitcoin(const char *p, const char *end, const char *code)
+{
+	char key[12];
+	double v;
+	to_case(key, sizeof key, rate_code(code), 0);
+	p = json_find(p, end, key);
+	v = p && *p == '{' ? json_num(p, json_skip(p), "value") : 0;
+	return valid_price(v) ? v : 0;
+}
+
+static void set_rate(struct money *m, const char *p, const char *end)
+{
+	const double from = per_bitcoin(p, end, m->code);
+	if (strcmp(rate_code(m->code), rate_code(currency)))
+		m->rate = from > 0 ? per_bitcoin(p, end, currency) / from : 0;
+}
+
+/* One small reply has the rates of all currencies. */
+static void fetch_rates(void)
+{
+	const char *p, *end;
+	const int status = http_get(SRC_GECKO, "/api/v3/exchange_rates", &p);
+	int i;
+
+	dirty = 1;
+	if (quit)
+		return;
+	if (status == 200) {
+		end = p + strlen(p);
+		if (per_bitcoin(p, end, "BTC") > 0) {
+			for (i = 0; i < nassets; i++) {
+				set_rate(&assets[i].price, p, end);
+				set_rate(&assets[i].avg, p, end);
+			}
+			rates.known = 1;
+			rates.fails = 0;
+			rates.error[0] = 0;
+			rates.next = mono_ms() + RATES_AGE;
+			return;
+		}
+		fail("CoinGecko: unexpected reply");
+	} else {
+		http_error(SRC_GECKO, status);
+	}
+	snprintf(rates.error, sizeof rates.error, "%s", last_error);
+	rates.next = backoff(rates.fails++);
 }
 
 static enum result fetch_prices(enum source src, struct coin **list, int n)
@@ -1956,6 +2076,12 @@ static int wanted(const struct coin *c)
 	       (view == V_TOTAL && c->hold > 0) || has_alert(c) || c->fresh;
 }
 
+static int rates_wanted(void)
+{
+	return rates.needed && nassets && !privacy && (!line_mode || json_mode) &&
+	       (view == V_LIST || view == V_TOTAL || view == V_REPORT);
+}
+
 static int price_due(const struct coin *c)
 {
 	if (once)
@@ -2055,6 +2181,12 @@ static int work(void)
 		return 1;
 	}
 
+	if (rates_wanted() && (once ? !rates.known && !rates.fails
+	                            : mono_ms() + DUE_SLACK >= rates.next)) {
+		fetch_rates();
+		return 1;
+	}
+
 	for (c = coins; c < coins + ncoins; c++) {
 		if ((r = needed_history(c)) < 0)
 			continue;
@@ -2086,6 +2218,8 @@ static int64_t idle_time(void)
 	int64_t now = mono_ms(), next = now + 3600000;
 	const struct coin *c;
 
+	if (rates_wanted() && rates.next < next)
+		next = rates.next;
 	for (c = coins; c < coins + ncoins; c++) {
 		if (!wanted(c))
 			continue;
@@ -3025,6 +3159,20 @@ static void draw_ranges(const struct coin *c, const struct series *s)
 
 static int alerts_shown; /* did the list have room for the limits? */
 
+/* Why an asset has no value yet, or NULL. */
+static const char *asset_problem(const struct asset *a, char *out, size_t size)
+{
+	if (asset_price(a) > 0)
+		return NULL;
+	if (!rates.known)
+		snprintf(out, size, "%s", rates.error[0] ? rates.error : "...");
+	else if (a->cash)
+		snprintf(out, size, "not a known currency, it needs price=");
+	else
+		snprintf(out, size, "no exchange rate for %s", a->price.code);
+	return out;
+}
+
 /* One block of rows per coin; taller terminals get taller sparklines. */
 static void draw_list(int last)
 {
@@ -3032,7 +3180,7 @@ static void draw_list(int last)
 	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
 	int alert_w = 0, limits_w = 0, profit_w = 0;
 	enum detail detail = D_NONE;
-	int held = 0, missing = 0;
+	int held = 0, missing = 0, lines = privacy ? 0 : nassets;
 	double total = 0, gain = 0;
 	double cost = 0, worth = 0; /* only coins with a purchase price */
 	int64_t newest = 0;
@@ -3070,6 +3218,25 @@ static void draw_list(int last)
 				                           owned(c) * c->price,
 				                           owned(c) * paid(c)));
 			}
+		}
+	}
+	for (i = 0; i < lines; i++) {
+		const struct asset *a = &assets[i];
+		const double price = asset_price(a), value = asset_value(a);
+		held++;
+		WIDEN(pair_w, a->name);
+		if (price <= 0) {
+			missing++;
+			continue;
+		}
+		WIDEN(price_w, fmt_price(tmp, sizeof tmp, price,
+		                         price_decimals(price)));
+		total += value;
+		if (asset_cost(a) > 0) {
+			cost += asset_cost(a);
+			worth += value;
+			WIDEN(profit_w, fmt_profit(tmp, sizeof tmp, value,
+			                           asset_cost(a)));
 		}
 	}
 	if (held) {
@@ -3139,6 +3306,9 @@ static void draw_list(int last)
 		last--; /* for the total */
 	else
 		held = 0;
+	if (lines > last - row - ncoins)
+		lines = last - row > ncoins; /* one for all of them, or none */
+	last -= lines;
 	height = (last - row) / ncoins;
 	height = height < 1 ? 1 : height > 3 ? 3 : height;
 	spark = height > 1 ? height - 1 : 1; /* the rest is spacing */
@@ -3203,6 +3373,55 @@ static void draw_list(int last)
 			end_row();
 		}
 	}
+	for (i = 0; i < lines; i++) {
+		const int all = lines < nassets;
+		const struct asset *a = &assets[i];
+		double price = asset_price(a), value = asset_value(a);
+		double paid_for = asset_cost(a), worth_now = value;
+		const char *problem = asset_problem(a, tmp, sizeof tmp);
+		int k;
+
+		for (k = 1; all && k < nassets; k++) {
+			value += asset_value(&assets[k]);
+			if (paid_for <= 0)
+				worth_now = 0;
+			if (asset_cost(&assets[k]) > 0)
+				worth_now += asset_value(&assets[k]);
+			paid_for += asset_cost(&assets[k]);
+		}
+		begin_row();
+		put(NULL, " ");
+		putf(TITLE, "%-*s", pair_w, all ? "+" : a->name);
+		put(NULL, "  ");
+		if (!all && problem) {
+			put(rates.known || rates.error[0] ? WARN : DIM, problem);
+			end_row();
+			continue;
+		}
+		if (all)
+			snprintf(tmp, sizeof tmp, "%d more", nassets);
+		else
+			fmt_price(tmp, sizeof tmp, price, price_decimals(price));
+		pad_to(col + price_w - (int)strlen(tmp));
+		put(all ? DIM : BOLD, tmp);
+		pad_to(col + 12);
+		if (value_w)
+			putf(NULL, "%*s", value_w, fmt_value(tmp, sizeof tmp, value));
+		if (profit_w)
+			putf(gain_color(worth_now - paid_for), "%*s", profit_w,
+			     paid_for <= 0 ? "" :
+			     fmt_profit(tmp, sizeof tmp, worth_now, paid_for));
+		if (a->cash)
+			snprintf(tmp, sizeof tmp, "%.10g owned", a->hold);
+		else
+			snprintf(tmp, sizeof tmp, "%.10g owned, %.10g %s each",
+			         a->hold, a->price.v, a->price.code);
+		if (!all && text_width(tmp) <= w) {
+			pad_to(cols - left + 2);
+			put(DIM, tmp);
+		}
+		end_row();
+	}
 	if (held) {
 		const double before = total - gain;
 		begin_row();
@@ -3243,7 +3462,8 @@ static double price_at(const struct series *s, int *i, int64_t t)
 
 /*
  * All holdings together as if they were one coin: what the amounts owned now
- * were worth over time. It starts where every coin has a price.
+ * were worth over time. It starts where every coin has a price. The assets have
+ * no history, so they count at their present value all the time.
  */
 static struct coin total;
 static char no_history[60]; /* coins that are not in the chart */
@@ -3254,15 +3474,25 @@ static void build_total(void)
 	struct series *out = &total.s[range_sel];
 	int64_t start = 0, end = 0, count;
 	int at[MAX_COINS] = { 0 }, i, k, step = 1, all_paid = 1;
+	const double flat = assets_value();
 	double gain = 0, cost = 0, before;
+	int held = 0;
 
-	total = (struct coin){ .sym = "TOTAL" };
+	total = (struct coin){ .sym = "TOTAL", .price = flat };
+	for (i = 0; i < nassets; i++) {
+		const struct asset *a = &assets[i];
+		const double paid_for = asset_cost(a);
+		/* Money costs what it is worth. */
+		cost += paid_for <= 0 && a->cash ? asset_value(a) : paid_for;
+		all_paid &= paid_for > 0 || a->cash;
+	}
 	no_history[0] = 0;
 	for (i = 0; i < ncoins; i++) {
 		const struct coin *c = &coins[i];
 		const struct series *s = &c->s[range_sel];
 		if (c->hold <= 0)
 			continue;
+		held++;
 		if (c->updated) {
 			total.price += c->hold * c->price;
 			gain += holding_gain(c);
@@ -3283,6 +3513,8 @@ static void build_total(void)
 		if (s->step > step)
 			step = s->step;
 	}
+	if (!held && flat > 0)
+		total.updated = time(NULL);
 	before = total.price - gain;
 	total.change = before > 0 ? gain / before * 100 : __builtin_nan("");
 	if (!end || no_history[0])
@@ -3298,7 +3530,8 @@ static void build_total(void)
 	out->n = (int)count;
 	for (k = 0; k < out->n; k++) {
 		struct point *p = &points[k];
-		*p = (struct point){ .t = end - (count - 1 - k) * step };
+		*p = (struct point){ .t = end - (count - 1 - k) * step,
+		                     .c = (float)flat };
 		for (i = 0; i < ncoins; i++)
 			if (coins[i].hold > 0)
 				p->c += coins[i].hold *
@@ -3307,24 +3540,27 @@ static void build_total(void)
 	}
 }
 
-/* The share of each coin, the largest first. */
+/* The share of each coin and asset, the largest first. */
 static void draw_shares(void)
 {
-	int used[MAX_COINS] = { 0 }, i, best;
+	double value[MAX_COINS + MAX_ASSETS];
+	int i, best;
 
+	for (i = 0; i < ncoins; i++)
+		value[i] = coins[i].updated ? coins[i].hold * coins[i].price : 0;
+	for (i = 0; i < nassets; i++)
+		value[ncoins + i] = asset_value(&assets[i]);
 	begin_row();
 	for (;;) {
-		for (best = -1, i = 0; i < ncoins; i++)
-			if (!used[i] && coins[i].hold > 0 && coins[i].updated &&
-			    (best < 0 || coins[i].hold * coins[i].price >
-			                 coins[best].hold * coins[best].price))
+		for (best = i = 0; i < ncoins + nassets; i++)
+			if (value[i] > value[best])
 				best = i;
-		if (best < 0)
+		if (value[best] <= 0)
 			break;
-		used[best] = 1;
-		putf(DIM, " %s ", coins[best].sym);
-		putf(NULL, "%.1f%% ", coins[best].hold * coins[best].price /
-		                      total.price * 100);
+		putf(DIM, " %s ", best < ncoins ? coins[best].sym
+		                                : assets[best - ncoins].name);
+		putf(NULL, "%.1f%% ", value[best] / total.price * 100);
+		value[best] = 0;
 	}
 	end_row();
 }
@@ -3354,6 +3590,14 @@ static void draw_total(int last)
 			worth += c->hold * c->price;
 		}
 	}
+	for (i = 0; i < nassets; i++) {
+		const double paid_for = asset_cost(&assets[i]);
+		unpaid |= paid_for <= 0 && !assets[i].cash;
+		if (paid_for > 0) {
+			cost += paid_for;
+			worth += asset_value(&assets[i]);
+		}
+	}
 	begin_row();
 	put(TITLE, " Portfolio");
 	if (total.updated) {
@@ -3362,6 +3606,8 @@ static void draw_total(int last)
 		put_change(total.change);
 		put(DIM, " 24h  ");
 		put(gain_color(gain), fmt_gain(tmp, sizeof tmp, gain));
+		if (assets_partial())
+			put(WARN, "  partial");
 		if (col + 11 <= cols) {
 			pad_to(cols - 9);
 			put(DIM, clock_text(total.updated, tmp, sizeof tmp));
@@ -3375,7 +3621,7 @@ static void draw_total(int last)
 		put(DIM, "  P/L ");
 		put(gain_color(worth - cost), fmt_profit(tmp, sizeof tmp, worth, cost));
 		if (unpaid)
-			put(DIM, "  of the coins with an average price");
+			put(DIM, "  of those with an average price");
 		end_row();
 	}
 	if (row < last)
@@ -3393,6 +3639,10 @@ static void draw_total(int last)
 	} else if (row < last && no_history[0]) {
 		begin_row();
 		putf(DIM, " Waiting for%s", no_history);
+		end_row();
+	} else if (row < last && !quote) {
+		begin_row();
+		put(DIM, " The chart needs a coin with hold=");
 		end_row();
 	}
 	candles = was_candles;
@@ -3508,7 +3758,7 @@ static void draw_report_total(void)
 {
 	const struct series *s = &total.s[range_sel];
 	const char *quote = NULL;
-	double gain = 0, value = 0, hi, lo;
+	double gain = 0, value = assets_value(), hi, lo;
 	int i, known = 1;
 	char tmp[80];
 
@@ -3538,6 +3788,8 @@ static void draw_report_total(void)
 	} else {
 		put(DIM, "  waiting for prices");
 	}
+	if (assets_partial())
+		put(WARN, "  partial");
 	build_total();
 	if (known && s->n && !no_history[0] && col + 40 <= cols) {
 		hi = lo = total.price;
@@ -3789,7 +4041,7 @@ static int any_holding(void)
 	int i;
 	for (i = 0; i < ncoins && coins[i].hold <= 0; i++)
 		;
-	return i < ncoins;
+	return i < ncoins || nassets;
 }
 
 static void draw_footer(const struct coin *c)
@@ -3807,6 +4059,8 @@ static void draw_footer(const struct coin *c)
 		for (i = 0, error = ""; i < ncoins && !*error; i++)
 			if (coins[i].updated || (view == V_TOTAL && coins[i].hold > 0))
 				error = coins[i].error;
+	if (view != V_CHART && !*error && rates_wanted())
+		error = rates.error;
 
 	begin_row();
 	put(NULL, " ");
@@ -3865,7 +4119,7 @@ static void draw_footer(const struct coin *c)
 			unicode ? "↑/↓ select" : "up/down select", "enter chart",
 			"q quit", "? keys", privacy ? "x show all" : "", "m move alert",
 			c->move > 0 ? "b set base" : "", "u/l limits", "h alerts",
-			owned(c) > 0 ? "p portfolio" : "", "d report", "s sort",
+			owned(c) > 0 || (nassets && !privacy) ? "p portfolio" : "", "d report", "s sort",
 			"+/- coins", !privacy && any_holding() ? "x privacy" : "",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
@@ -3890,7 +4144,7 @@ static void draw_footer(const struct coin *c)
 	} else {
 		const char *const hints[] = {
 			unicode ? "1-7 ←/→ range" : "1-7 range", "c candles", "v volume",
-			ncoins > 1 ? "tab coin" : "", ncoins > 1 ? "esc list" : "",
+			ncoins > 1 ? "tab coin" : "", has_list() ? "esc list" : "",
 			"q quit", "? keys", privacy ? "x show all" : "", "m move alert",
 			c->move > 0 ? "b set base" : "", "u/l limits", "h alerts",
 			"+/- coins", !privacy && any_holding() ? "x privacy" : "",
@@ -4043,7 +4297,7 @@ static void toggle_view(void)
 {
 	if (!on_coins()) {
 		open_view(view);
-	} else if (ncoins > 1) {
+	} else if (has_list()) {
 		view = view == V_LIST ? V_CHART : V_LIST;
 		dirty = 1;
 	}
@@ -4057,6 +4311,8 @@ static void retry_now(void)
 			c->next = 0;
 		c->hist_next = 0;
 	}
+	if (rates.fails)
+		rates.next = 0;
 }
 
 static void ask(enum question what)
@@ -4464,6 +4720,69 @@ static int coin_option(struct coin *c, const char *name, const char *value)
 	return 1;
 }
 
+/* A price with an optional currency, such as 2.5 or 2.5usd. */
+static void parse_money(struct money *m, const char *s)
+{
+	char *end;
+	m->v = strtod(s, &end);
+	if (end == s || !valid_price(m->v) ||
+	    (*end && (!is_word(end, "") || strlen(end) > 8)))
+		die("expected a price such as 2.5 or 2.5usd", s);
+	to_case(m->code, sizeof m->code, end, 1);
+}
+
+static struct asset *add_asset(const char *s)
+{
+	struct asset *a = &assets[nassets];
+	const char *error;
+	struct coin c;
+
+	if (nassets == MAX_ASSETS)
+		die("too many assets, the limit is 16", NULL);
+	if ((error = parse_coin(&c, s)))
+		die(strstr(error, "coin") ? "invalid asset" : error, s);
+	if (strlen(c.arg) >= sizeof a->name)
+		die("the name is too long", s);
+	memcpy(a->name, c.sym, sizeof a->name);
+	a->hold = c.hold;
+	a->avg.v = c.avg;
+	nassets++;
+	return a;
+}
+
+static int asset_option(struct asset *a, const char *name, const char *value)
+{
+	if (!strcmp(name, "hold"))
+		a->hold = parse_number(value);
+	else if (!strcmp(name, "price"))
+		parse_money(&a->price, value);
+	else if (!strcmp(name, "avg"))
+		parse_money(&a->avg, value);
+	else
+		return 0;
+	return 1;
+}
+
+/* Prices without a currency are in that of the file. */
+static void finish_money(struct money *m, const char *code)
+{
+	if (!m->code[0])
+		snprintf(m->code, sizeof m->code, "%.11s", code);
+	if (!strcmp(rate_code(m->code), rate_code(currency)))
+		m->rate = 1;
+	else if (m->v > 0)
+		rates.needed = 1;
+}
+
+static void finish_asset(struct asset *a, const char *file_currency)
+{
+	a->cash = a->price.v <= 0;
+	if (a->cash)
+		a->price.v = 1;
+	finish_money(&a->price, a->cash ? a->name : file_currency);
+	finish_money(&a->avg, file_currency);
+}
+
 /*
  * Fill in settings that c does not have yet. Prices are skipped when they are
  * in another currency than the one shown.
@@ -4610,9 +4929,9 @@ static void remove_coin(int i)
 		asking = ASK_NONE;
 	if (cur > i || cur == ncoins)
 		cur = cur ? cur - 1 : 0;
-	if (ncoins == 1 && view == V_LIST)
+	if (!has_list() && view == V_LIST)
 		view = V_CHART;
-	if (ncoins == 1)
+	if (!has_list())
 		back_to = V_CHART;
 	dirty = 1;
 }
@@ -4854,6 +5173,8 @@ static void strip_comment(char *s)
 /*
  * "name = value" lines; # starts a comment. A coin line may carry settings:
  * coin = night hold=5000 avg=0.042 above=0.035 below=0.030
+ * and so may one with something else that is owned:
+ * asset = u-coin hold=120 price=2.5usd
  */
 static void read_config(void)
 {
@@ -4875,7 +5196,8 @@ static void read_config(void)
 	config_path = path;
 	for (config_line = 1; fgets(text, sizeof text, f); config_line++) {
 		char *name, *value, *word, *save;
-		struct coin *c;
+		struct asset *a = NULL;
+		struct coin *c = NULL;
 		size_t len;
 
 		if (!strchr(text, '\n') && !feof(f))
@@ -4899,23 +5221,29 @@ static void read_config(void)
 			              name[3] == 'm' ? &on_move : &on_summary, value);
 			continue;
 		}
-		if (strcmp(name, "coin")) {
+		if (strcmp(name, "coin") && strcmp(name, "asset")) {
 			if (!global_option(name, value))
 				die("unknown setting", name);
 			continue;
 		}
 		word = strtok_r(value, space, &save);
 		if (!word)
-			die("missing coin", NULL);
-		c = add_coin(word);
+			die("missing name", NULL);
+		if (*name == 'a')
+			a = add_asset(word);
+		else
+			c = add_coin(word);
 		while ((word = strtok_r(NULL, space, &save))) {
 			char *v = strchr(word, '=');
 			if (!v)
 				die("expected setting=value", word);
 			*v++ = 0;
-			if (!coin_option(c, word, v))
-				die("unknown coin setting", word);
+			if (a ? !asset_option(a, word, v) : !coin_option(c, word, v))
+				die(a ? "unknown asset setting" : "unknown coin setting",
+				    word);
 		}
+		if (a && a->hold <= 0)
+			die("an asset needs hold", a->name);
 	}
 	fclose(f);
 	config_path = NULL;
@@ -5012,7 +5340,13 @@ static void parse_args(int argc, char **argv)
 			die("coin options need a coin", NULL);
 		from_list = 1;
 		sync_list(0);
+	} else {
+		nassets = 0; /* they belong to the list in the file */
 	}
+	for (i = 0; i < nassets; i++)
+		finish_asset(&assets[i], config_currency);
+	if (!ncoins && nassets)
+		die("assets are shown with coins, add one to the configuration", NULL);
 	if (!ncoins) {
 		usage(stderr);
 		exit(2);
@@ -5027,7 +5361,7 @@ static void parse_args(int argc, char **argv)
 		if (c->base_given > 0 && c->move <= 0)
 			die("base needs move", c->arg);
 	}
-	view = ncoins > 1 ? V_LIST : V_CHART;
+	view = has_list() ? V_LIST : V_CHART;
 	if (!watch)
 		return;
 	if (once)
@@ -5066,6 +5400,8 @@ static double round2(double v)
 
 static void print_json(void)
 {
+	const int extra = privacy ? 0 : nassets;
+	const struct asset *a;
 	const struct coin *c;
 
 	puts("[");
@@ -5104,7 +5440,40 @@ static void print_json(void)
 			json_text("error", c->error);
 		else
 			printf("\"error\":null");
-		puts(c + 1 < coins + ncoins ? "}," : "}");
+		puts(c + 1 < coins + ncoins || extra ? "}," : "}");
+	}
+	/* The same keys, so that the values of all objects can be summed. */
+	for (a = assets; a < assets + extra; a++) {
+		const double value = asset_value(a), cost = asset_cost(a);
+		const int ok = value > 0, paid_for = cost > 0;
+		char problem[96];
+
+		printf("  {");
+		json_text("symbol", a->name);
+		putchar(',');
+		json_text("currency", currency);
+		printf(",\"source\":null");
+		json_number("price", asset_price(a), ok);
+		json_number("change_24h_percent", 0, 0);
+		json_number("high_24h", 0, 0);
+		json_number("low_24h", 0, 0);
+		json_number("volume_24h", 0, 0);
+		json_number("market_cap", 0, 0);
+		json_number("updated", 0, 0);
+		json_number("amount", a->hold, 1);
+		json_number("value", value, ok);
+		json_number("value_change_24h", 0, 0);
+		json_number("average_price", cost / a->hold, paid_for);
+		json_number("profit", value - cost, ok && paid_for);
+		json_number("profit_percent",
+		            paid_for ? round2((value / cost - 1) * 100) : 0,
+		            ok && paid_for);
+		putchar(',');
+		if (asset_problem(a, problem, sizeof problem))
+			json_text("error", problem);
+		else
+			printf("\"error\":null");
+		puts(a + 1 < assets + extra ? "}," : "}");
 	}
 	puts("]");
 }
@@ -5112,7 +5481,7 @@ static void print_json(void)
 static int run_once(void)
 {
 	const struct coin *c;
-	int status = 0, shown = 0;
+	int status = 0, shown = 0, i;
 
 	if (line_mode)
 		view = V_LIST; /* prices of all coins */
@@ -5136,6 +5505,13 @@ static int run_once(void)
 				printf(" %+.1f%%", c->change);
 		}
 		shown++;
+	}
+	for (i = 0; i < nassets && rates_wanted(); i++) {
+		char problem[96];
+		if (asset_problem(&assets[i], problem, sizeof problem)) {
+			fprintf(stderr, "dctick: %s: %s\n", assets[i].name, problem);
+			status = 1;
+		}
 	}
 	if (line_mode && shown)
 		putchar('\n');

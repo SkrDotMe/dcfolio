@@ -130,6 +130,26 @@ and USD prices are added together as if they were equal. Amounts given on the
 command line are visible to other users of the machine and stay in your shell
 history; the configuration file avoids both.
 
+### Other assets
+
+Money and things that no exchange lists count too. Give them in the configuration
+file:
+
+```
+asset = usd hold=1500
+asset = eur hold=800 avg=1.05
+asset = u-coin hold=120 price=2.5usd avg=1.8usd
+```
+
+An asset without a price is a currency, and its exchange rate comes from CoinGecko
+once an hour. USDT and USDC count as US dollars. For anything else, write what one is
+worth as `price`; it stays the same until you change it. `price` and `avg` can end with
+a currency, and are otherwise in the currency of the file.
+
+Assets are listed below the coins and count in the total, the portfolio and `--json`.
+Their values have no history, so they never add to the change in 24 hours. They are
+left out when you name coins on the command line.
+
 ### Portfolio
 
 ![Thirty day chart of the value of three holdings](screenshots/portfolio.png)
@@ -138,7 +158,8 @@ Press `p` to see the value of all your holdings as one chart, with the share of 
 coin. The chart shows what the amounts you own **now** were worth at past prices;
 dctick does not know when you bought them. It starts where every coin has a price,
 so one young coin makes it shorter. If all coins have an average price, the total
-paid is drawn as a line.
+paid is drawn as a line. [Other assets](#other-assets) count at their present value all
+the time.
 
 ### Report
 
@@ -317,6 +338,8 @@ set -g status-right "#(dctick --line night btc)"
 - `updated` is a Unix timestamp, and `volume_24h` is in the quote currency.
 - The fields from `amount` to `profit_percent` exist only for coins with a holding.
   Those from the configuration file count too, so check before sharing the output.
+- [Other assets](#other-assets) follow the coins with the same fields. Those that they
+  do not have, such as `source` and `change_24h_percent`, are `null`.
 - If a coin fails, its `error` tells why, and the exit status is 1.
 
 For example, with [jq](https://jqlang.org):
@@ -346,6 +369,10 @@ coin = night hold=5000 avg=0.042 above=0.035 below=0.030
 coin = btc hold=0.05 avg=39500
 coin = eth move=5%
 
+# other things you own
+asset = eur hold=800
+asset = u-coin hold=120 price=2.5usd
+
 currency = eur
 range = 7d
 interval = 10
@@ -373,7 +400,8 @@ No account or API key is needed.
 3. **CoinGecko** is the fallback for everything else. Its free data updates about
    once a minute, so dctick does not poll it more often. Its history is limited
    to one year (also for `all`), and it allows only a few requests per minute.
-   If you hit the limit, dctick waits and retries.
+   If you hit the limit, dctick waits and retries. The exchange rates for
+   [other assets](#other-assets) also come from here, if any are needed.
 
 If several coins share a ticker, CoinGecko's largest one by market cap is used.
 To pick another, pass its CoinGecko id if the id contains a dash, for example
