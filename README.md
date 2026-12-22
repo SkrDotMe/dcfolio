@@ -1,4 +1,4 @@
-# dctick
+# dcfolio
 
 A lightweight live cryptocurrency tracker for the Linux terminal, written in
 plain C. It shows live prices, line and candle charts,
@@ -20,26 +20,40 @@ make
 sudo make install          # optional, installs to /usr/local
 ```
 
-This also installs the manual pages: `man dctick` for the program and
-`man 5 dctick` for the configuration file. Without installing, read them with
-`man ./dctick.1`. `sudo make uninstall` removes everything again.
+This also installs the manual pages: `man dcfolio` for the program and
+`man 5 dcfolio` for the configuration file. Without installing, read them with
+`man ./dcfolio.1`. `sudo make uninstall` removes everything again.
+
+### Coming from dctick
+
+Up to version 1.13 this program was called dctick. Quit it, and remove the old one:
+
+```sh
+systemctl --user disable --now dctick    # only if you use the service
+rm -f ~/.config/systemd/user/dctick.service
+sudo rm -f /usr/local/bin/dctick /usr/local/share/man/man[15]/dctick.[15]
+```
+
+At its first start dcfolio moves `~/.config/dctick` and `~/.local/state/dctick` to the
+new name, so your settings, alerts and coins stay as they are. If you use the service,
+install [dcfolio.service](dcfolio.service) as told [below](#alerts-in-the-background).
 
 ## Usage
 
 ```sh
-dctick night                      # live chart of NIGHT
-dctick btc eth night              # watchlist, Enter opens a chart
-dctick night -r 7d                # start with the 7 day chart
-dctick night -c eur               # prices in euros
-dctick night --candles --volume   # candles with volume bars
-dctick night:5000 btc:0.05        # include the value of your holdings
-dctick night:5000@0.042           # and your profit, bought at 0.042 on average
-dctick night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
-dctick night -m 5%                # alert at each 5 % move up or down
-dctick --watch                    # only watch the alerts, no display
-dctick -1 btc                     # print once and exit, handy in scripts
-dctick -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
-dctick --json night btc           # the same values and more for scripts
+dcfolio night                      # live chart of NIGHT
+dcfolio btc eth night              # watchlist, Enter opens a chart
+dcfolio night -r 7d                # start with the 7 day chart
+dcfolio night -c eur               # prices in euros
+dcfolio night --candles --volume   # candles with volume bars
+dcfolio night:5000 btc:0.05        # include the value of your holdings
+dcfolio night:5000@0.042           # and your profit, bought at 0.042 on average
+dcfolio night -a 0.035 -b 0.030    # alert at 0.035 and above, 0.030 and below
+dcfolio night -m 5%                # alert at each 5 % move up or down
+dcfolio --watch                    # only watch the alerts, no display
+dcfolio -1 btc                     # print once and exit, handy in scripts
+dcfolio -l night btc               # NIGHT 0.03270 -5.4%  BTC 43339.61 -4.3%
+dcfolio --json night btc           # the same values and more for scripts
 ```
 
 | Option | Meaning |
@@ -156,7 +170,7 @@ left out when you name coins on the command line.
 
 Press `p` to see the value of all your holdings as one chart, with the share of each
 coin. The chart shows what the amounts you own **now** were worth at past prices;
-dctick does not know when you bought them. It starts where every coin has a price,
+dcfolio does not know when you bought them. It starts where every coin has a price,
 so one young coin makes it shorter. If all coins have an average price, the total
 paid is drawn as a line. [Other assets](#other-assets) count at their present value all
 the time.
@@ -170,7 +184,7 @@ fired. The coins are listed from the best to the worst. Nothing is sent anywhere
 ### Privacy mode
 
 Press `x` to hide what you own, for example before you share your screen, and again to
-show it. `dctick --private` starts with it on. Amounts, values, average prices and
+show it. `dcfolio --private` starts with it on. Amounts, values, average prices and
 profits are left out of every view, as well as of `--once` and `--json`; the portfolio
 does not open, and the list is not sorted by value. The mode is not remembered: without
 the option everything is shown at the next start.
@@ -179,20 +193,20 @@ the option everything is shown at the next start.
 
 Press `+` and type a ticker to add a coin, or `sol:5@150` if you own 5 bought at 150
 on average. `-` removes the selected coin. The configuration file is not changed: what
-you add or remove is kept in `~/.local/state/dctick/coins`. Coins that were given on
+you add or remove is kept in `~/.local/state/dcfolio/coins`. Coins that were given on
 the command line change only until you quit.
 
 ### Alerts
 
 `--above` and `--below` apply to the coin before them, so each coin can have its
-own limits: `dctick btc -b 40000 night -a 0.035`. In dctick, set them with `u` and
+own limits: `dcfolio btc -b 40000 night -a 0.035`. In dcfolio, set them with `u` and
 `l`; `0` turns one off.
 
 When a limit is reached, the terminal bell rings once, the price is highlighted, and
 a message stays at the bottom for 30 seconds or until you press a key. If your command
 failed, that is shown until you press a key. The alert is armed again once the price
 has moved 0.5 % back. Only the price at each refresh is checked, so a spike between
-two refreshes can go unnoticed. Alerts work only while dctick is running; see
+two refreshes can go unnoticed. Alerts work only while dcfolio is running; see
 [Alerts in the background](#alerts-in-the-background) for a way to keep it so.
 
 The limits are shown above the chart and in the watchlist. The chart also has a
@@ -226,8 +240,8 @@ direction:
 | 0.0357 | +5 % | 0.0339 and 0.0375 |
 | 0.0375 | +5 % | 0.0356 and 0.0394 |
 
-Move alerts are kept in `~/.local/state/dctick` (or `$XDG_STATE_HOME/dctick`), so a
-move that happens while dctick is not running is noticed at the next start. The
+Move alerts are kept in `~/.local/state/dcfolio` (or `$XDG_STATE_HOME/dcfolio`), so a
+move that happens while dcfolio is not running is noticed at the next start. The
 configuration file is never changed. What you set with `m`, `b`, `u` and `l` stays in
 force until you change the same setting of that coin in the file.
 
@@ -237,7 +251,7 @@ nothing is saved.
 #### Past alerts
 
 Press `h` to see past alerts, the newest first. About a thousand are kept in
-`~/.local/state/dctick/alerts`, also those that fired while only `dctick --watch` was
+`~/.local/state/dcfolio/alerts`, also those that fired while only `dcfolio --watch` was
 running.
 
 #### Quiet hours
@@ -280,33 +294,33 @@ on_move = ntfy publish mytopic "%coin% moved %move% from %base% to %price%"
 Quotes group words as in a shell, but no shell is involved, so aliases, `~`,
 pipes and variables do not work; put those in a script and run that. The command
 runs in the background and its output is discarded. If it cannot be started or
-fails, dctick says so at the bottom of the screen. To test it, set a limit that
-is already passed: `dctick btc --above 1`.
+fails, dcfolio says so at the bottom of the screen. To test it, set a limit that
+is already passed: `dcfolio btc --above 1`.
 
 Commands run in the live view and with `--watch`, not with `--once`, `--line` or
 `--json`.
 
 #### Alerts in the background
 
-`dctick --watch` shows nothing but watches the coins that have an alert, writes a
+`dcfolio --watch` shows nothing but watches the coins that have an alert, writes a
 line to its output when one fires, and runs your command. It needs no terminal and
-keeps trying when the network is down. [dctick.service](dctick.service) runs it
+keeps trying when the network is down. [dcfolio.service](dcfolio.service) runs it
 as a systemd user service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp dctick.service ~/.config/systemd/user/
-systemctl --user enable --now dctick
+cp dcfolio.service ~/.config/systemd/user/
+systemctl --user enable --now dcfolio
 loginctl enable-linger            # keep it running while you are logged out
-journalctl --user -u dctick       # what has happened
+journalctl --user -u dcfolio      # what has happened
 ```
 
 The service reads the configuration file when it starts, so restart it after a
-change: `systemctl --user restart dctick`. Alerts and coins that you change in dctick
+change: `systemctl --user restart dcfolio`. Alerts and coins that you change in dcfolio
 itself need no restart. The service may not have the same `PATH` as your shell; if
 your command is not found, give its full path.
 
-If you open dctick while the service runs, alerts from the configuration file
+If you open dcfolio while the service runs, alerts from the configuration file
 still show on the screen, but only the service runs the command, so you get one
 message and not two. A move alert is the exception: whichever notices the move
 first runs the command. Alerts given on the command line run it as usual.
@@ -317,7 +331,7 @@ first runs the command. Alerts given on the command line run it as usual.
 
 ```
 set -g status-interval 60
-set -g status-right "#(dctick --line night btc)"
+set -g status-right "#(dcfolio --line night btc)"
 ```
 
 ### JSON
@@ -345,20 +359,20 @@ set -g status-right "#(dctick --line night btc)"
 For example, with [jq](https://jqlang.org):
 
 ```sh
-dctick --json night | jq '.[0].price'
-dctick --json btc eth | jq -r '.[] | "\(.symbol) \(.price)"'
+dcfolio --json night | jq '.[0].price'
+dcfolio --json btc eth | jq -r '.[] | "\(.symbol) \(.price)"'
 ```
 
 ## Configuration
 
-dctick reads `~/.config/dctick/config` (or `$XDG_CONFIG_HOME/dctick/config`) if
-it exists. With coins listed there, plain `dctick` is enough.
+dcfolio reads `~/.config/dcfolio/config` (or `$XDG_CONFIG_HOME/dcfolio/config`) if
+it exists. With coins listed there, plain `dcfolio` is enough.
 
 [config.example](config.example) lists every setting and is a good start:
 
 ```sh
-mkdir -p ~/.config/dctick
-cp config.example ~/.config/dctick/config
+mkdir -p ~/.config/dcfolio
+cp config.example ~/.config/dcfolio/config
 ```
 
 A configuration in use might look like this:
@@ -398,9 +412,9 @@ No account or API key is needed.
 2. **Kraken** is tried next. It covers many euro pairs, such as NIGHT/EUR. Prices
    are refreshed at most every 2 seconds.
 3. **CoinGecko** is the fallback for everything else. Its free data updates about
-   once a minute, so dctick does not poll it more often. Its history is limited
+   once a minute, so dcfolio does not poll it more often. Its history is limited
    to one year (also for `all`), and it allows only a few requests per minute.
-   If you hit the limit, dctick waits and retries. The exchange rates for
+   If you hit the limit, dcfolio waits and retries. The exchange rates for
    [other assets](#other-assets) also come from here, if any are needed.
 
 If several coins share a ticker, CoinGecko's largest one by market cap is used.

@@ -1,14 +1,14 @@
 .\" SPDX-License-Identifier: MIT
-.TH DCTICK 1 2026-12-20 dctick "User Commands"
+.TH DCFOLIO 1 2026-12-22 dcfolio "User Commands"
 .SH NAME
-dctick \- live cryptocurrency prices, charts and alerts in the terminal
+dcfolio \- live cryptocurrency prices, charts and alerts in the terminal
 .SH SYNOPSIS
-.B dctick
+.B dcfolio
 .RI [ options ]
 .RI [ COIN
 .RI [ "coin options" ]]...
 .SH DESCRIPTION
-.B dctick
+.B dcfolio
 shows live prices, line and candle charts, trading volume, the value of your
 holdings and price alerts.
 It uses little power and works well over SSH.
@@ -25,7 +25,7 @@ or a CoinGecko id that contains a dash, such as
 .BR midnight\-3 .
 One coin opens as a chart and several as a list.
 Without coins, those in the configuration file are shown; see
-.BR dctick (5).
+.BR dcfolio (5).
 .TP
 .IB COIN : AMOUNT
 also shows the value of what you hold, as in
@@ -207,7 +207,7 @@ for 30 seconds or until a key is pressed.
 A command can be run as well, for example to send a push message; see
 .BR on_above ", " on_below " and " on_move
 in
-.BR dctick (5).
+.BR dcfolio (5).
 Only the price at each refresh is checked, so a short spike can go unnoticed.
 .PP
 An alert at a price limit is armed again once the price has moved 0.5 % back.
@@ -218,21 +218,21 @@ The price then becomes the new base, so the next alert takes a further move of
 the same size in either direction.
 Alerts set with a key or in the configuration file are saved, so a move that
 happens while
-.B dctick
+.B dcfolio
 is not running is noticed at the next start.
 .SS Alerts in the background
-.B dctick \-\-watch
+.B dcfolio \-\-watch
 needs no terminal.
 It follows the coins that have an alert, writes a line to its output when one
 fires, runs the commands and keeps trying when the network is down.
 It notices at once when alerts or coins are changed with the keys of another
-.BR dctick .
+.BR dcfolio .
 Changes to the configuration file need a restart.
 .PP
 While it runs, the live view still shows the alerts of the configuration file,
 but each command is run only once.
 The source package contains
-.IR dctick.service ,
+.IR dcfolio.service ,
 which runs it as a systemd user service.
 .SH EXIT STATUS
 .TP
@@ -264,12 +264,12 @@ Directory of the lock file that tells the live view that
 is running.
 .SH FILES
 .TP
-.I \(ti/.config/dctick/config
+.I \(ti/.config/dcfolio/config
 Configuration file, see
-.BR dctick (5).
+.BR dcfolio (5).
 It is never written.
 .TP
-.I \(ti/.local/state/dctick/
+.I \(ti/.local/state/dcfolio/
 What was set with the keys: alerts in one file for each coin and currency, and
 added and removed coins in
 .IR coins .
@@ -277,23 +277,23 @@ Past alerts are in
 .IR alerts .
 .SH EXAMPLES
 .TP
-.B dctick night
+.B dcfolio night
 Live chart of NIGHT.
 .TP
-.B dctick btc eth night \-c eur
+.B dcfolio btc eth night \-c eur
 List of three coins in euros.
 .TP
-.B dctick night \-r 7d \-\-candles \-\-volume
+.B dcfolio night \-r 7d \-\-candles \-\-volume
 Candles and volume of seven days.
 .TP
-.B dctick btc \-b 40000 night \-a 0.035
+.B dcfolio btc \-b 40000 night \-a 0.035
 Alert when BTC falls to 40000 or NIGHT rises to 0.035.
 .TP
-.B dctick \-\-line night btc
+.B dcfolio \-\-line night btc
 Print for example
 .RB \(dq "NIGHT 0.03270 \-5.4%  BTC 43339.61 \-4.3%" \(dq.
 .SH NOTES
 Prices come from third parties and may be delayed or wrong.
 This is not financial advice.
 .SH SEE ALSO
-.BR dctick (5)
+.BR dcfolio (5)

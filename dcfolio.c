@@ -1,5 +1,5 @@
 /*
- * dctick - a lightweight live cryptocurrency tracker for the terminal
+ * dcfolio - a lightweight live cryptocurrency tracker for the terminal
  * SPDX-License-Identifier: MIT
  *
  * Single thread, one keep-alive TLS connection, no timers besides ppoll().
@@ -35,7 +35,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-#define VERSION       "1.13.0"
+#define VERSION       "2.0.0"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
 #define MAX_ARGS      64
@@ -110,7 +110,7 @@ struct coin {
 	double avg;           /* average purchase price, 0 = not given */
 	int alert;            /* 1 = fired above, -1 = fired below */
 	int own_limits;       /* limits given on the command line */
-	int listed;           /* in the list that "dctick --watch" follows */
+	int listed;           /* in the list that "dcfolio --watch" follows */
 	int hidden;           /* configured, but removed in the live view */
 	int fresh;            /* just added, not yet known to exist */
 	int got;              /* set when a reply contained this coin */
@@ -157,7 +157,7 @@ static int once, line_mode, json_mode, use_color = 1, unicode;
 static int watch; /* only alerts, no display */
 static int candles, show_volume;
 static char last_error[96], alert_text[96], command_error[96];
-static const char left_to_watcher[] = "command left to dctick --watch";
+static const char left_to_watcher[] = "command left to dcfolio --watch";
 static char notice[160]; /* answer to a key, shown until the next one */
 static double notice_down, notice_up; /* prices at its end, 0 = none */
 static int64_t alert_until, notice_until; /* monotonic ms */
@@ -580,7 +580,7 @@ static int http_get(enum source src, const char *path, const char **body)
 	char req[MAX_PATH + 256];
 	int64_t deadline = mono_ms() + HTTP_TIMEOUT;
 	int n = snprintf(req, sizeof req,
-		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: dctick/" VERSION "\r\n"
+		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: dcfolio/" VERSION "\r\n"
 		"Accept: application/json\r\n\r\n", path, host);
 
 	if (n < 0 || n >= (int)sizeof req)
@@ -1333,7 +1333,7 @@ static void reap_commands(void)
 }
 
 /*
- * While "dctick --watch" runs, it holds a shared lock on a file. The live view
+ * While "dcfolio --watch" runs, it holds a shared lock on a file. The live view
  * then leaves the commands to it, or every message would be sent twice.
  */
 static int open_lock(void)
@@ -1341,7 +1341,7 @@ static int open_lock(void)
 	const char *dir = getenv("XDG_RUNTIME_DIR");
 	char path[256];
 	if (!dir || *dir != '/' ||
-	    snprintf(path, sizeof path, "%s/dctick-watch.lock", dir) >=
+	    snprintf(path, sizeof path, "%s/dcfolio-watch.lock", dir) >=
 	    (int)sizeof path)
 		return -1;
 	return open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1373,7 +1373,7 @@ static int state_dir(char *out, size_t size)
 {
 	const char *dir = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
 	const int given = dir && *dir == '/';
-	const int n = snprintf(out, size, "%s%s/dctick",
+	const int n = snprintf(out, size, "%s%s/dcfolio",
 	                       given ? dir : home ? home : "",
 	                       given ? "" : "/.local/state");
 	return n < (int)size ? n : 0;
@@ -1505,7 +1505,7 @@ static int is_quiet(void)
 
 /*
  * After the quiet hours, tell about their alerts with one command. The time of
- * the last summary is saved, so only one dctick sends it, also after a restart.
+ * the last summary is saved, so only one dcfolio sends it, also after a restart.
  */
 static void send_summary(void)
 {
@@ -1579,8 +1579,8 @@ static void send_summary(void)
 
 /*
  * what: the reason in words, such as "above 0.035"
- * cmd: NULL if another dctick has run it
- * sole: no other dctick will report the same
+ * cmd: NULL if another dcfolio has run it
+ * sole: no other dcfolio will report the same
  */
 static void fire_alert(const struct coin *c, const struct command *cmd,
                        const char *what, double limit, double move, double base,
@@ -1647,7 +1647,7 @@ static void alerts_unsaved(struct coin *c)
 }
 
 /*
- * The live view and "dctick --watch" share the file, so only the one that
+ * The live view and "dcfolio --watch" share the file, so only the one that
  * notices a move first reports it.
  */
 static int open_saved(struct coin *c, enum access access)
@@ -1783,7 +1783,7 @@ static void describe_limits(char *out, size_t size, const struct coin *c)
 		snprintf(out, size, "%s price limits are off", c->sym);
 }
 
-/* Take over limits that another dctick has saved. */
+/* Take over limits that another dcfolio has saved. */
 static void adopt_limits(struct coin *c, const struct saved *b)
 {
 	char text[120];
@@ -1934,7 +1934,7 @@ static void check_move(struct coin *c)
 		write_saved(c, fd, &b);
 	}
 	if (b.move != c->move || (b.move > 0 && b.price != old)) {
-		/* This is the first price, or another dctick made the change. */
+		/* This is the first price, or another dcfolio made the change. */
 		const int told = b.from > 0 && old > 0;
 		c->move = b.move;
 		c->base = b.price;
@@ -4564,7 +4564,7 @@ static int locale_is_utf8(void)
 
 static void usage(FILE *f)
 {
-	fputs("Usage: dctick [options] [COIN [coin options]]...\n"
+	fputs("Usage: dcfolio [options] [COIN [coin options]]...\n"
 	      "\n"
 	      "Live cryptocurrency prices and charts in the terminal.\n"
 	      "\n"
@@ -4606,7 +4606,7 @@ static void usage(FILE *f)
 	      "      - = remove it, r = refresh, t = next theme,\n"
 	      "      x = hide what you own, ? = show the keys, q = quit\n"
 	      "\n"
-	      "Configuration: ~/.config/dctick/config (see man 5 dctick)\n",
+	      "Configuration: ~/.config/dcfolio/config (see man 5 dcfolio)\n",
 	      f);
 }
 
@@ -4616,12 +4616,12 @@ static int config_line;
 __attribute__((noreturn))
 static void die(const char *what, const char *arg)
 {
-	fputs("dctick: ", stderr);
+	fputs("dcfolio: ", stderr);
 	if (config_path)
 		fprintf(stderr, "%s:%d: ", config_path, config_line);
 	fprintf(stderr, "%s%s%s\n", what, arg ? ": " : "", arg ? arg : "");
 	if (!config_path)
-		fputs("Try 'dctick --help'.\n", stderr);
+		fputs("Try 'dcfolio --help'.\n", stderr);
 	exit(2);
 }
 
@@ -5186,9 +5186,9 @@ static void read_config(void)
 	int n;
 
 	if (dir && *dir)
-		n = snprintf(path, sizeof path, "%s/dctick/config", dir);
+		n = snprintf(path, sizeof path, "%s/dcfolio/config", dir);
 	else if (home && *home)
-		n = snprintf(path, sizeof path, "%s/.config/dctick/config", home);
+		n = snprintf(path, sizeof path, "%s/.config/dcfolio/config", home);
 	else
 		return;
 	if (n >= (int)sizeof path || !(f = fopen(path, "re")))
@@ -5300,7 +5300,7 @@ static void parse_args(int argc, char **argv)
 			usage(stdout);
 			exit(0);
 		} else if (is_option(a, "-V", "--version")) {
-			puts("dctick " VERSION);
+			puts("dcfolio " VERSION);
 			exit(0);
 		} else if (is_option(a, "-w", "--watch")) {
 			watch = 1;
@@ -5493,7 +5493,7 @@ static int run_once(void)
 		print_json();
 	for (c = coins; c < coins + ncoins; c++) {
 		if (c->error[0]) {
-			fprintf(stderr, "dctick: %s\n", c->error);
+			fprintf(stderr, "dcfolio: %s\n", c->error);
 			status = 1;
 		}
 		if (!c->updated || json_mode)
@@ -5509,7 +5509,7 @@ static int run_once(void)
 	for (i = 0; i < nassets && rates_wanted(); i++) {
 		char problem[96];
 		if (asset_problem(&assets[i], problem, sizeof problem)) {
-			fprintf(stderr, "dctick: %s: %s\n", assets[i].name, problem);
+			fprintf(stderr, "dcfolio: %s: %s\n", assets[i].name, problem);
 			status = 1;
 		}
 	}
@@ -5576,7 +5576,7 @@ static int run_watch(void)
 	for (i = 0; i < ncoins; i++)
 		n += has_alert(&coins[i]);
 	snprintf(text, sizeof text, "watching %d coin%s", n, n == 1 ? "" : "s");
-	log_line(stdout, n ? text : "no alerts yet, press m in dctick to set one");
+	log_line(stdout, n ? text : "no alerts yet, press m in dcfolio to set one");
 	for (i = 0; i < ncoins; i++)
 		if (coins[i].move > 0 && coins[i].base > 0)
 			log_move(&coins[i], 0);
@@ -5607,6 +5607,69 @@ static int run_watch(void)
 	return 0;
 }
 
+/*
+ * Up to version 1.13 the name was dctick. Take over a directory from then, but
+ * never replace one that is already in use: rename() refuses to do that.
+ */
+static void adopt_directory(const char *base, const char *sub)
+{
+	char old[512], new[512];
+
+	if (snprintf(old, sizeof old, "%s%s/dctick", base, sub) >=
+	    (int)sizeof old ||
+	    snprintf(new, sizeof new, "%s%s/dcfolio", base, sub) >=
+	    (int)sizeof new)
+		return;
+	if (!rename(old, new))
+		fprintf(stderr, "dcfolio: moved %s to %s\n", old, new);
+	else if (errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST &&
+	         errno != EISDIR && errno != ENOTDIR)
+		fprintf(stderr, "dcfolio: cannot move %s to %s: %s\n", old, new,
+		        strerror(errno));
+}
+
+/* An old watcher would go on writing to the old place. */
+static int old_watcher_running(void)
+{
+	const char *dir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	int fd, busy;
+
+	if (!dir || *dir != '/' ||
+	    snprintf(path, sizeof path, "%s/dctick-watch.lock", dir) >=
+	    (int)sizeof path || (fd = open(path, O_RDWR | O_CLOEXEC)) < 0)
+		return 0;
+	busy = flock(fd, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK;
+	close(fd);
+	return busy;
+}
+
+static void adopt_dctick(int argc, char **argv)
+{
+	const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+	const char *state = getenv("XDG_STATE_HOME");
+	int i;
+
+	for (i = 1; i < argc; i++) /* these change nothing */
+		if (is_option(argv[i], "-h", "--help") ||
+		    is_option(argv[i], "-V", "--version"))
+			return;
+	if (old_watcher_running()) {
+		fputs("dcfolio: \"dctick --watch\" is still running. Stop it first, "
+		      "for example with\n"
+		      "  systemctl --user disable --now dctick\n", stderr);
+		exit(2);
+	}
+	if (config && *config)
+		adopt_directory(config, "");
+	else if (home && *home)
+		adopt_directory(home, "/.config");
+	if (state && *state == '/')
+		adopt_directory(state, "");
+	else if (home && *home)
+		adopt_directory(home, "/.local/state");
+}
+
 int main(int argc, char **argv)
 {
 	const char *nc = getenv("NO_COLOR"), *term = getenv("TERM");
@@ -5615,6 +5678,7 @@ int main(int argc, char **argv)
 	unicode = locale_is_utf8();
 	if ((nc && *nc) || !isatty(STDOUT_FILENO) || (term && !strcmp(term, "dumb")))
 		use_color = 0;
+	adopt_dctick(argc, argv);
 	read_config();
 	parse_args(argc, argv);
 
@@ -5622,7 +5686,7 @@ int main(int argc, char **argv)
 	prctl(PR_SET_TIMERSLACK, 50000000UL); /* let the kernel batch wakeups */
 	setup_signals();
 	if (!net_init()) {
-		fputs("dctick: cannot initialize TLS\n", stderr);
+		fputs("dcfolio: cannot initialize TLS\n", stderr);
 		return 1;
 	}
 	for (i = 0; i < ncoins; i++)
@@ -5659,7 +5723,7 @@ int main(int argc, char **argv)
 		if (i == ncoins) { /* nothing left to show */
 			tui_leave();
 			for (i = 0; i < ncoins; i++)
-				fprintf(stderr, "dctick: %s\n", coins[i].error);
+				fprintf(stderr, "dcfolio: %s\n", coins[i].error);
 			return 1;
 		}
 		wait = idle_time();
