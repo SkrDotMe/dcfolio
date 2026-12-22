@@ -113,7 +113,7 @@ no volume bars, and their candles are built from price samples.
 |---|---|
 | `default` | the 16 standard colors, so it follows the colors of your terminal |
 | `midnight` | dark blue with clear colors |
-| `nord`, `gruvbox`, `dracula`, `solarized` | the well-known palettes |
+| `nord`, `gruvbox`, `dracula`, `solarized`, `tokyo-night`, `catppuccin`, `rose-pine` | the well-known palettes |
 | `ember` | glowing reds and yellows |
 | `paper`, `snow` | light: warm and cool |
 | `green`, `amber` | old monitors |
@@ -122,6 +122,7 @@ no volume bars, and their candles are built from price samples.
 | `mono` | grays only |
 | `terminal` | the 16 colors and the background of your terminal |
 | `aurora`, `forest`, `candy`, `lagoon`, `neon`, `fjord`, `harvest` | more colorful ones |
+| `slate`, `teletext` | calm grays; bright colors on black, like on an old TV |
 
 Press `t` and go through them with the arrow keys. `Enter` keeps the one on the
 screen, `Esc` brings the old one back. It is saved as
