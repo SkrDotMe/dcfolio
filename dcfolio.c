@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION       "2.1.1"
+#define VERSION       "2.1.2"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
 #define MAX_ARGS      64
@@ -214,7 +214,8 @@ static double asset_value(const struct asset *a)
 /* What was paid, 0 = not known. */
 static double asset_cost(const struct asset *a)
 {
-	return a->hold * a->avg.v * a->avg.rate;
+	/* Without a value to compare with it would look like a loss. */
+	return asset_price(a) > 0 ? a->hold * a->avg.v * a->avg.rate : 0;
 }
 
 static double assets_value(void)
@@ -3215,11 +3216,23 @@ static const char *asset_problem(const struct asset *a, char *out, size_t size)
 }
 
 /* One block of rows per coin; taller terminals get taller sparklines. */
+/* How much of an asset is owned, and what one is worth if with_price. */
+static const char *asset_note(char *text, size_t size, const struct asset *a,
+                              int with_price)
+{
+	const int n = snprintf(text, size, "%.10g owned", a->hold);
+	if (with_price && !a->cash)
+		snprintf(text + n, size - (size_t)n, ", %.10g %s each", a->price.v,
+		         a->price.code);
+	return text;
+}
+
 static void draw_list(int last)
 {
 	int i, y, first, fit, height, spark, w, left;
 	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
 	int alert_w = 0, limits_w = 0, profit_w = 0, gap;
+	int note = 2; /* text after an asset: 2 = all, 1 = amount, 0 = none */
 	enum detail detail = D_NONE;
 	int held = 0, missing = 0, lines = privacy ? 0 : nassets;
 	double total = 0, gain = 0;
@@ -3417,6 +3430,10 @@ static void draw_list(int last)
 			end_row();
 		}
 	}
+	for (i = 0; i < lines && note; i++) /* the same for each of them */
+		while (note && text_width(asset_note(tmp, sizeof tmp, &assets[i],
+		                                     note == 2)) > w)
+			note--;
 	for (i = 0; i < lines; i++) {
 		const int all = lines < nassets;
 		const struct asset *a = &assets[i];
@@ -3455,14 +3472,9 @@ static void draw_list(int last)
 			putf(gain_color(worth_now - paid_for), "%*s", profit_w,
 			     paid_for <= 0 ? "" :
 			     fmt_profit(tmp, sizeof tmp, worth_now, paid_for));
-		if (a->cash)
-			snprintf(tmp, sizeof tmp, "%.10g owned", a->hold);
-		else
-			snprintf(tmp, sizeof tmp, "%.10g owned, %.10g %s each",
-			         a->hold, a->price.v, a->price.code);
-		if (!all && text_width(tmp) <= w) {
+		if (!all && note) {
 			pad_to(cols - left + 2);
-			put(DIM, tmp);
+			put(DIM, asset_note(tmp, sizeof tmp, a, note == 2));
 		}
 		end_row();
 	}
@@ -5634,6 +5646,7 @@ static void print_json(void)
 	/* The same keys, so that the values of all objects can be summed. */
 	for (a = assets; a < assets + extra; a++) {
 		const double value = asset_value(a), cost = asset_cost(a);
+		const double avg = a->avg.v * a->avg.rate;
 		const int ok = value > 0, paid_for = cost > 0;
 		char problem[96];
 
@@ -5652,7 +5665,7 @@ static void print_json(void)
 		json_number("amount", a->hold, 1);
 		json_number("value", value, ok);
 		json_number("value_change_24h", 0, 0);
-		json_number("average_price", cost / a->hold, paid_for);
+		json_number("average_price", avg, avg > 0);
 		json_number("profit", value - cost, ok && paid_for);
 		json_number("profit_percent",
 		            paid_for ? round2((value / cost - 1) * 100) : 0,
