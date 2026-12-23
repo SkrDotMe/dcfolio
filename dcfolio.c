@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION       "2.1.2"
+#define VERSION       "2.1.3"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
 #define MAX_ARGS      64
@@ -3216,11 +3216,36 @@ static const char *asset_problem(const struct asset *a, char *out, size_t size)
 }
 
 /* One block of rows per coin; taller terminals get taller sparklines. */
+/* An amount owned; millions and more are short, "~" if that rounds them. */
+static const char *fmt_amount(char *out, size_t size, double v)
+{
+	static const char units[] = "MBT";
+	double unit = 1e6, shown;
+	int i = 0;
+
+	if (v < unit) {
+		snprintf(out, size, "%.10g", v);
+		return out;
+	}
+	for (;; i++, unit *= 1e3) {
+		snprintf(out, size, "%.1f", v / unit);
+		shown = strtod(out, NULL);
+		if (shown < 1000 || !units[i + 1])
+			break;
+	}
+	snprintf(out, size, "%s%.10g%c",
+	         __builtin_fabs(shown * unit - v) > v * 1e-9 ? "~" : "", shown,
+	         units[i]);
+	return out;
+}
+
 /* How much of an asset is owned, and what one is worth if with_price. */
 static const char *asset_note(char *text, size_t size, const struct asset *a,
                               int with_price)
 {
-	const int n = snprintf(text, size, "%.10g owned", a->hold);
+	char amount[32];
+	const int n = snprintf(text, size, "%s owned",
+	                       fmt_amount(amount, sizeof amount, a->hold));
 	if (with_price && !a->cash)
 		snprintf(text + n, size - (size_t)n, ", %.10g %s each", a->price.v,
 		         a->price.code);
