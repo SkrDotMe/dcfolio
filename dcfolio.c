@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION       "2.0.0"
+#define VERSION       "2.1.0"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
 #define MAX_ARGS      64
@@ -173,6 +173,7 @@ static char add_request[48], remove_request[48]; /* see apply_requests() */
 static int privacy; /* do not show what is owned */
 static int from_list; /* no coins on the command line */
 static int scrolled; /* in the alert history */
+static char only_coin[16]; /* show only its past alerts, "" = all */
 static enum { S_CONFIG, S_CHANGE, S_VALUE, S_NAME, NSORTS } sort_by;
 static const char *const sorts[NSORTS] = { "config", "change", "value", "name" };
 static int quiet_from = -1, quiet_to; /* minutes of the day, -1 = never */
@@ -3708,26 +3709,100 @@ static void put_entry(const struct entry *e)
 	end_row();
 }
 
+/* The coins that have past alerts, by name. */
+static struct { char sym[16]; int n; } alert_coins[64];
+static int nalert_coins;
+
+static void find_alert_coins(void)
+{
+	const int max = sizeof alert_coins / sizeof *alert_coins;
+	const char *p, *end;
+	struct entry e;
+	int i, diff = 1;
+
+	load_history();
+	nalert_coins = 0;
+	for (p = history; (end = strchr(p, '\n')); p = end + 1) {
+		if (!parse_entry(p, &e))
+			continue;
+		for (i = 0; i < nalert_coins; i++) {
+			diff = strcmp(alert_coins[i].sym, e.sym);
+			if (diff >= 0)
+				break;
+		}
+		if (i == nalert_coins || diff) {
+			if (nalert_coins == max)
+				continue;
+			memmove(&alert_coins[i + 1], &alert_coins[i],
+			        (size_t)(nalert_coins - i) * sizeof *alert_coins);
+			strcpy(alert_coins[i].sym, e.sym);
+			alert_coins[i].n = 0;
+			nalert_coins++;
+		}
+		alert_coins[i].n++;
+	}
+}
+
+/* Position of the filter: 0 = all, 1 = the first of alert_coins. */
+static int filter_at(void)
+{
+	int i;
+	for (i = nalert_coins; i > 0; i--)
+		if (!strcmp(alert_coins[i - 1].sym, only_coin))
+			break;
+	return i;
+}
+
+/* The filter, as much of it as fits in w columns. */
+static void draw_filter(int at, int w)
+{
+	const int end = col + w;
+	int i, first = at, used = 0;
+
+	for (i = at; i >= 0; i--) { /* the chosen one is always shown */
+		used += (i ? text_width(alert_coins[i - 1].sym) : 3) + 2;
+		if (used > w)
+			break;
+		first = i;
+	}
+	for (i = first; i <= nalert_coins; i++) {
+		const char *name = i ? alert_coins[i - 1].sym : "all";
+		if (col + text_width(name) + 2 > end)
+			break;
+		putf(i == at ? SELECTED : DIM, " %s ", name);
+	}
+}
+
 /* Past alerts, the newest first. */
 static void draw_alerts(int last)
 {
 	const int room = last - row - 1;
 	const char *p;
+	char count[48];
 	struct entry e;
-	int n = 0, skip;
+	int i, at, n = 0, skip;
 
-	load_history();
-	for (p = history; (p = strchr(p, '\n')); p++)
-		n++;
+	find_alert_coins();
+	at = filter_at();
+	if (!at)
+		only_coin[0] = 0; /* its alerts may be gone */
+	for (i = 0; i < nalert_coins; i++)
+		if (!at || i == at - 1)
+			n += alert_coins[i].n;
 	if (scrolled > n - 1)
 		scrolled = n ? n - 1 : 0;
 	begin_row();
 	put(TITLE, " Alerts");
 	if (n)
-		putf(DIM, "  %d-%d of %d", scrolled + 1,
-		     scrolled + room < n ? scrolled + room : n, n);
+		snprintf(count, sizeof count, "  %d-%d of %d", scrolled + 1,
+		         scrolled + room < n ? scrolled + room : n, n);
 	else
-		put(DIM, "  none so far");
+		strcpy(count, "  none so far");
+	if (nalert_coins > 1) {
+		put(NULL, "  ");
+		draw_filter(at, cols - col - text_width(count));
+	}
+	put(DIM, count);
 	end_row();
 	skip = scrolled;
 	p = history + strlen(history);
@@ -3736,7 +3811,8 @@ static void draw_alerts(int last)
 
 		for (p--; p > history && p[-1] != '\n'; p--)
 			;
-		if (end[-1] != '\n' || !parse_entry(p, &e) || skip-- > 0)
+		if (end[-1] != '\n' || !parse_entry(p, &e) ||
+		    (at && strcmp(e.sym, only_coin)) || skip-- > 0)
 			continue;
 		put_entry(&e);
 	}
@@ -4033,14 +4109,14 @@ static void draw_report(int last)
 static void draw_help(int last)
 {
 	static const char *const keys[][2] = {
-		{ "up down j k tab", "select a coin, scroll the alerts" },
+		{ "up down j k tab", "select a coin; up down = scroll the alerts" },
 		{ "enter esc", "open the chart, go back" },
 		{ "1-7 left right", "range of the chart" },
 		{ "c v", "candles, volume" },
 		{ "m", "move alert: each time the price moves this many percent" },
 		{ "b", "count the move alert from the current price" },
 		{ "u l", "upper and lower limit: alert at this price" },
-		{ "h", "past alerts" },
+		{ "h", "past alerts; left right tab = only those of one coin" },
 		{ "p", "value of all holdings" },
 		{ "d", "report: how the coins did over the range" },
 		{ "x", "privacy mode: hide or show what you own" },
@@ -4166,6 +4242,8 @@ static void draw_footer(const struct coin *c)
 	} else if (view == V_ALERTS || view == V_HELP) {
 		const char *const hints[] = {
 			"esc back", "q quit",
+			view == V_HELP || nalert_coins < 2 ? ""
+			: unicode ? "←/→ coin" : "left/right coin",
 			view == V_HELP ? "" : unicode ? "↑/↓ scroll" : "up/down scroll",
 		};
 		put_hints(hints, sizeof hints / sizeof *hints);
@@ -4295,6 +4373,18 @@ static void select_range(int r)
 	}
 }
 
+/* Show the past alerts of the next coin, or of all of them. */
+static void select_filter(int delta)
+{
+	int at;
+
+	find_alert_coins();
+	at = (filter_at() + delta + nalert_coins + 1) % (nalert_coins + 1);
+	strcpy(only_coin, at ? alert_coins[at - 1].sym : "");
+	scrolled = 0;
+	dirty = 1;
+}
+
 static void select_coin(int delta)
 {
 	if (view == V_ALERTS) {
@@ -4330,6 +4420,7 @@ static void open_view(enum view v)
 		back_to = view;
 	view = view == v ? back_to : v;
 	scrolled = 0;
+	only_coin[0] = 0;
 	dirty = 1;
 }
 
@@ -4502,6 +4593,8 @@ static void read_keys(void)
 			}
 			if (ch == 'P') /* F1 */
 				open_view(V_HELP);
+			else if ((ch == 'C' || ch == 'D') && view == V_ALERTS)
+				select_filter(ch == 'C' ? 1 : -1);
 			else if (ch == 'C')
 				select_range(range_sel + 1);
 			else if (ch == 'D')
@@ -4518,6 +4611,8 @@ static void read_keys(void)
 			quit = 1;
 		} else if (ch >= '1' && ch < '1' + NRANGES) {
 			select_range(ch - '1');
+		} else if (ch == '\t' && view == V_ALERTS) {
+			select_filter(1);
 		} else if (ch == '\t') {
 			select_coin(1);
 		} else if (ch == '\r' || ch == '\n') {
