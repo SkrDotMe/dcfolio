@@ -284,7 +284,8 @@ nothing is saved.
 
 #### Past alerts
 
-Press `h` to see past alerts, the newest first. About a thousand are kept in
+Press `h` to see past alerts, the newest first. `←` `→` or `Tab` shows only those of
+one coin: the coins that have any are in the top row. About a thousand are kept in
 `~/.local/state/dcfolio/alerts`, also those that fired while only `dcfolio --watch` was
 running.
 
