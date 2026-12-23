@@ -196,6 +196,7 @@ a currency, and are otherwise in the currency of the file. The name can have up 
 letters, digits and the characters `-/._+`, such as `u-coin/a`.
 
 Assets are listed below the coins and count in the total, the portfolio and `--json`.
+The amount is shown after them, millions in a short form such as `~5.9M owned`.
 Their values have no history, so they never add to the change in 24 hours. They are
 left out when you name coins on the command line.
 
