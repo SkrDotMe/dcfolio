@@ -192,7 +192,8 @@ asset = u-coin hold=120 price=2.5usd avg=1.8usd
 An asset without a price is a currency, and its exchange rate comes from CoinGecko
 once an hour. USDT and USDC count as US dollars. For anything else, write what one is
 worth as `price`; it stays the same until you change it. `price` and `avg` can end with
-a currency, and are otherwise in the currency of the file.
+a currency, and are otherwise in the currency of the file. The name can have up to 15
+letters, digits and the characters `-/._+`, such as `u-coin/a`.
 
 Assets are listed below the coins and count in the total, the portfolio and `--json`.
 Their values have no history, so they never add to the change in 24 hours. They are

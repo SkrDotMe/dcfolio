@@ -38,7 +38,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION       "2.1.0"
+#define VERSION       "2.1.1"
 #define MAX_COINS     16
 #define MAX_ASSETS    16
 #define MAX_ARGS      64
@@ -3219,7 +3219,7 @@ static void draw_list(int last)
 {
 	int i, y, first, fit, height, spark, w, left;
 	int pair_w = 4, price_w = 5, value_w = 0, gain_w = 0, vol_w = 0;
-	int alert_w = 0, limits_w = 0, profit_w = 0;
+	int alert_w = 0, limits_w = 0, profit_w = 0, gap;
 	enum detail detail = D_NONE;
 	int held = 0, missing = 0, lines = privacy ? 0 : nassets;
 	double total = 0, gain = 0;
@@ -3352,6 +3352,9 @@ static void draw_list(int last)
 	last -= lines;
 	height = (last - row) / ncoins;
 	height = height < 1 ? 1 : height > 3 ? 3 : height;
+	/* An empty row above the total, unless the coins need it. */
+	gap = held && lines && last - row > height * ncoins;
+	last -= gap;
 	spark = height > 1 ? height - 1 : 1; /* the rest is spacing */
 	fit = (last - row) / height;
 	i = shown_at(cur);
@@ -3461,6 +3464,10 @@ static void draw_list(int last)
 			pad_to(cols - left + 2);
 			put(DIM, tmp);
 		}
+		end_row();
+	}
+	if (gap) {
+		begin_row();
 		end_row();
 	}
 	if (held) {
@@ -4820,10 +4827,10 @@ static double parse_number(const char *s)
 }
 
 /*
- * COIN, COIN:AMOUNT or COIN:AMOUNT@AVERAGE_PRICE. Returns what is wrong, or
- * NULL.
+ * COIN, COIN:AMOUNT or COIN:AMOUNT@AVERAGE_PRICE. The name has letters, digits
+ * and the characters in marks. Returns what is wrong, or NULL.
  */
-static const char *parse_coin(struct coin *c, const char *s)
+static const char *parse_named(struct coin *c, const char *s, const char *marks)
 {
 	char word[sizeof c->arg];
 	size_t len;
@@ -4836,7 +4843,7 @@ static const char *parse_coin(struct coin *c, const char *s)
 		return "invalid coin";
 	memcpy(word, s, len);
 	word[len] = 0;
-	if (!is_word(word, "-"))
+	if (!is_word(word, marks))
 		return "invalid coin";
 	if (s[len]) {
 		char amount[48];
@@ -4855,6 +4862,11 @@ static const char *parse_coin(struct coin *c, const char *s)
 	to_case(c->sym, sizeof c->sym, word, 1);
 	c->change = __builtin_nan("");
 	return NULL;
+}
+
+static const char *parse_coin(struct coin *c, const char *s)
+{
+	return parse_named(c, s, "-");
 }
 
 static struct coin *add_coin(const char *s)
@@ -4918,7 +4930,8 @@ static struct asset *add_asset(const char *s)
 
 	if (nassets == MAX_ASSETS)
 		die("too many assets, the limit is 16", NULL);
-	if ((error = parse_coin(&c, s)))
+	/* The name is only shown, never a part of a request or a file name. */
+	if ((error = parse_named(&c, s, "-/._+")))
 		die(strstr(error, "coin") ? "invalid asset" : error, s);
 	if (strlen(c.arg) >= sizeof a->name)
 		die("the name is too long", s);
